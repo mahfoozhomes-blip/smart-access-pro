@@ -1,0 +1,663 @@
+﻿import { createId } from '../lib/events';
+import { isDemoMode, supabasePublishableKey, supabaseUrl } from '../lib/env';
+import { supabase } from '../lib/supabaseClient';
+import type { AccessEvent, AppUser, Device, UnlockCommand } from '../lib/types';
+import {
+  applyAcknowledgement,
+  buildUnlockCommand,
+  expireIfNeeded,
+  UNLOCK_COMMAND_TTL_MS,
+  isCommandExpired,
+} from '../lib/unlock';
+import { authorizeUnlock } from '../lib/permissions';
+import type { Repository } from './repository';
+class DeviceApiError extends Error {
+  constructor(message: string, readonly status?: number, readonly code?: string) {
+    super(message);
+    this.name = 'DeviceApiError';
+  }
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Supabase FunctionsHttpError hides the server's JSON reason in `context`. */
+async function edgeFunctionErrorMessage(error: unknown, fallback: string): Promise<string> {
+  const context = (error as { context?: unknown } | null)?.context;
+  if (context instanceof Response) {
+    let detail = '';
+    try {
+      const body = (await context.clone().json()) as { error?: unknown; message?: unknown };
+      if (typeof body.error === 'string') detail = body.error;
+      else if (typeof body.message === 'string') detail = body.message;
+    } catch {
+      // Keep the status when the body is not JSON.
+    }
+    if (context.status === 429) {
+      return detail || 'Too many requests. Please wait a moment and try again.';
+    }
+    if (context.status === 401 || context.status === 403) {
+      return detail || 'Access denied. Check your account permissions.';
+    }
+    if (context.status === 404) {
+      return detail || 'The requested item could not be found.';
+    }
+    if (context.status === 409) {
+      return detail || 'The controller is offline or not ready.';
+    }
+    if (context.status >= 500) {
+      return 'Connection issue — please try again.';
+    }
+    return detail || 'The request could not be completed.';
+  }
+  if (error instanceof Error && error.message) return error.message;
+  return fallback;
+}
+
+// Credential commands are serialised instead of fired in parallel. Deleting
+// several fingerprints used to send one edge-function request per row at the
+// same instant, which the per-user limiter rejected with HTTP 429. A shared
+// queue plus a minimum gap keeps bulk deletes inside the limit; a 429 that does
+// slip through is retried with the server's Retry-After instead of surfacing a
+// pop-up error.
+let credentialCommandChain: Promise<unknown> = Promise.resolve();
+let lastCredentialCommandAt = 0;
+const CREDENTIAL_COMMAND_GAP_MS = 1_200;
+
+async function invokeCredentialCommand(
+  body: Record<string, unknown>,
+): Promise<{ data: unknown; error: unknown }> {
+  const run = async (): Promise<{ data: unknown; error: unknown }> => {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const wait = Math.max(0, lastCredentialCommandAt + CREDENTIAL_COMMAND_GAP_MS - Date.now());
+      if (wait > 0) await sleep(wait);
+      lastCredentialCommandAt = Date.now();
+
+      const result = await supabase.functions.invoke('request-enrollment', { body });
+      if (!result.error) return result;
+
+      const context = (result.error as { context?: unknown } | null)?.context;
+      if (!(context instanceof Response) || context.status !== 429 || attempt === 3) return result;
+
+      const headerValue = Number(context.headers.get('retry-after'));
+      const retryAfterMs = Number.isFinite(headerValue) && headerValue > 0
+        ? Math.min(headerValue, 30) * 1000
+        : 5000 * (attempt + 1);
+      await sleep(retryAfterMs);
+    }
+    return { data: null, error: new Error('The credential request could not be completed.') };
+  };
+
+  const queued = credentialCommandChain.then(run, run);
+  credentialCommandChain = queued.then(
+    () => undefined,
+    () => undefined,
+  );
+  return queued;
+}
+
+export interface UnlockOutcome {
+  command: UnlockCommand;
+  event: AccessEvent;
+  acknowledged: boolean;
+}
+
+let unlockFunctionWarmed = false;
+
+/**
+ * Supabase Edge Functions run cold after a few idle minutes, and a cold start
+ * lands entirely on the first tap of the day. An unauthenticated OPTIONS request
+ * costs the backend nothing (the function answers before touching the database)
+ * and starts the isolate, so the real request is served warm.
+ */
+export function warmUnlockFunction(): void {
+  if (unlockFunctionWarmed || !supabaseUrl) return;
+  unlockFunctionWarmed = true;
+  void fetch(`${supabaseUrl.replace(/\/+$/, '')}/functions/v1/request-unlock`, {
+    method: 'OPTIONS',
+    headers: { apikey: supabasePublishableKey },
+  }).catch(() => {
+    // A warm-up failure is irrelevant: the real request reports its own errors.
+  });
+}
+
+/**
+ * Requests a remote unlock through the authenticated Supabase Edge Function,
+ * then waits for the controller's authenticated heartbeat acknowledgement.
+ * The relay is driven only by the firmware, for the firmware-timed duration.
+ */
+export async function performRemoteUnlock(options: {
+  repo: Repository;
+  user: AppUser;
+  device: Device;
+  entranceName: string;
+  onCommandQueued?: (command: UnlockCommand) => void;
+}): Promise<UnlockOutcome> {
+  const { repo, user, device, entranceName } = options;
+  const demo = repo.mode === 'demo';
+
+  const gate = authorizeUnlock(user, device);
+  if (!gate.allowed) throw new Error(gate.message ?? 'Remote unlock is not permitted.');
+
+  let command = buildUnlockCommand({
+    user,
+    device,
+    isDemo: demo,
+    ttlMs: UNLOCK_COMMAND_TTL_MS,
+  });
+
+  if (demo) {
+    await repo.set('unlockCommands', command.commandId, command);
+    options.onCommandQueued?.(command);
+    await sleep(1400);
+    const ack = {
+      commandId: command.commandId,
+      deviceId: device.deviceId,
+      receivedAt: Date.now(),
+      result: 'success' as const,
+      relayMs: device.unlockDurationMs,
+    };
+    command = applyAcknowledgement(command, ack, Date.now()).command;
+    await repo.set('unlockCommands', command.commandId, command);
+    await repo.update('devices', device.deviceId, {
+      lastSeen: new Date().toISOString(),
+      lastReportedLockState: 'locked',
+      lockStateReportedAt: new Date().toISOString(),
+    });
+  } else if (repo.mode === 'supabase') {
+    // Supabase client attaches the current user's access token and publishable key.
+    const { data, error } = await supabase.functions.invoke('request-unlock', {
+      body: { deviceId: device.deviceId },
+    });
+
+    if (error) {
+      throw new DeviceApiError(
+        await edgeFunctionErrorMessage(error, 'The secure unlock request failed.'),
+        502,
+        'supabase-request-unlock-failed',
+      );
+    }
+
+    const result = data as {
+      success?: boolean;
+      commandId?: string;
+      deviceId?: string;
+      expiresAt?: string;
+      status?: string;
+      error?: string;
+    } | null;
+
+    if (!result?.success || !result.commandId || !result.expiresAt || result.deviceId !== device.deviceId) {
+      throw new DeviceApiError(
+        result?.error || 'The server did not return a valid command.',
+        502,
+        'invalid-unlock-response',
+      );
+    }
+
+    command = {
+      ...command,
+      commandId: result.commandId,
+      requestedAt: new Date().toISOString(),
+      expiresAt: result.expiresAt,
+      status: 'pending',
+      isDemo: false,
+    };
+    options.onCommandQueued?.(command);
+
+    // The ESP32 polls on its heartbeat and acknowledges only after it has
+    // executed the command. The UI must not assume success before that ACK.
+    // The poll hands back the record it read, so a resolved acknowledgement does
+    // not cost a second round trip.
+    const polled = await pollForAcknowledgement(repo, command, false, {
+      deviceId: device.deviceId,
+      requestedAt: command.requestedAt,
+    });
+    command = polled ?? command;
+
+    if (!polled) {
+      // The relay was reported but the command row was not readable yet (or a
+      // read failed transiently). Re-read so the outcome is real, and keep the
+      // local command if the read still fails.
+      let remoteCommand: UnlockCommand | null = null;
+      try {
+        remoteCommand = await repo.get('unlockCommands', command.commandId);
+      } catch {
+        remoteCommand = null;
+      }
+      command = remoteCommand ?? command;
+    }
+
+    if (command.status === 'pending') {
+      // The heartbeat is also an independent hardware report. If it shows the
+      // relay went on after this request, the door did open even where the
+      // command acknowledgement was not persisted in time.
+      const deviceAfter = await repo.get('devices', device.deviceId).catch(() => null);
+      const reportedAt = Date.parse(deviceAfter?.lockStateReportedAt ?? '');
+      const relayObserved =
+        deviceAfter?.lastReportedLockState === 'unlocked' &&
+        Number.isFinite(reportedAt) &&
+        reportedAt >= Date.parse(command.requestedAt);
+
+      command = {
+        ...command,
+        status: 'failed',
+        result: 'timeout',
+        errorCode: relayObserved ? 'controller-unlocked-ack-missing' : 'ack-timeout-unconfirmed',
+      };
+    }
+  }
+
+  const acknowledged = command.status === 'acknowledged';
+  const event: AccessEvent = {
+    eventId: createId('evt'),
+    deviceId: device.deviceId,
+    entranceId: device.entranceId,
+    entranceName,
+    userId: user.uid,
+    userName: user.displayName,
+    actorRole: user.role,
+    credentialType: 'remote',
+    credentialReference: command.commandId,
+    eventType: 'unlock-command',
+    result: acknowledged ? 'granted' : 'denied',
+    timestamp: new Date().toISOString(),
+    source: 'remote',
+    controllerId: device.deviceId,
+    note:
+      command.status === 'acknowledged'
+        ? demo
+          ? 'DEMO simulation — no physical relay was activated'
+          : `Acknowledged by controller (${command.relayMs && command.relayMs > 0 ? command.relayMs : device.unlockDurationMs} ms timed release)`
+        : command.errorCode === 'controller-unlocked-ack-missing'
+          ? 'The controller reported the door unlocked, but its command acknowledgement was not saved before the deadline. Check the controller before retrying.'
+          : command.errorCode === 'ack-timeout-unconfirmed'
+            ? 'No controller acknowledgement received before expiry. Physical lock state is unconfirmed.'
+            : command.status === 'expired'
+            ? 'Command expired before acknowledgement. Physical lock state is unconfirmed.'
+            : `Controller reported a failure${command.errorCode ? ` (${command.errorCode})` : ''}`,
+    isDemo: demo,
+  };
+
+  await repo.set('accessEvents', event.eventId, event);
+  return { command, event, acknowledged };
+}
+
+async function pollForAcknowledgement(
+  repo: Repository,
+  initial: UnlockCommand,
+  persistExtendedExpiry: boolean,
+  deviceWatch: { deviceId: string; requestedAt: string } | null = null,
+): Promise<UnlockCommand | null> {
+  const expiresAt = new Date(initial.expiresAt).getTime();
+  const deadline = (Number.isFinite(expiresAt) ? expiresAt : Date.now()) + (persistExtendedExpiry ? 4000 : 6000);
+  let polls = 0;
+  let relayObservedAt = 0;
+
+  while (Date.now() < deadline) {
+    // Check immediately, then every 40 ms: the read itself costs a round trip,
+    // so any extra sleep here lands directly on the user's perceived latency.
+    if (polls > 0) await sleep(40);
+    polls += 1;
+
+    let current: UnlockCommand | null = null;
+    try {
+      current = await repo.get('unlockCommands', initial.commandId);
+    } catch {
+      // Ignore a transient read failure and keep polling until the deadline.
+      current = null;
+    }
+    if (current && current.status !== 'pending') return current;
+
+    // The heartbeat is an independent hardware report. Stop waiting as soon as
+    // the controller reports an unlock that happened after this request, even if
+    // the command row is not readable yet (RLS/network delay).
+    if (deviceWatch && polls % 4 === 0) {
+      const deviceState = await repo.get('devices', deviceWatch.deviceId).catch(() => null);
+      const reportedAt = Date.parse(deviceState?.lockStateReportedAt ?? '');
+      if (
+        deviceState?.lastReportedLockState === 'unlocked' &&
+        Number.isFinite(reportedAt) &&
+        reportedAt >= Date.parse(deviceWatch.requestedAt)
+      ) {
+        relayObservedAt = relayObservedAt || Date.now();
+      }
+    }
+    // Give the acknowledgement a short grace period after the relay report:
+    // both are written by the same heartbeat, so the command row can lag it.
+    if (relayObservedAt > 0 && Date.now() - relayObservedAt >= 2000) return null;
+
+    if (persistExtendedExpiry && isCommandExpired(initial)) {
+      if (current) await repo.set('unlockCommands', initial.commandId, expireIfNeeded(current));
+      else await repo.set('unlockCommands', initial.commandId, expireIfNeeded(initial));
+      return current ? expireIfNeeded(current) : null;
+    }
+  }
+  return null;
+}
+
+export interface EnrollmentOutcome {
+  ok: boolean;
+  requestId?: string;
+  sensorTemplateId?: number;
+  uid?: string;
+  message: string;
+  simulated: boolean;
+}
+
+/** Fingerprint templates remain inside the R307S sensor. */
+export async function performEnrollment(options: {
+  repo: Repository;
+  device: Device;
+  kind: 'fingerprint' | 'rfid';
+  label: string;
+}): Promise<EnrollmentOutcome> {
+  const { repo, device, kind, label } = options;
+  if (device.status !== 'online') {
+    return {
+      ok: false,
+      message: 'The controller is offline, so enrollment cannot start. No record was created.',
+      simulated: false,
+    };
+  }
+
+  const capability = kind === 'fingerprint'
+    ? device.capabilities.fingerprintEnrollment
+    : device.capabilities.rfidEnrollment;
+
+  if (!capability) {
+    return { ok: false, message: 'This controller firmware does not support this enrollment type.', simulated: false };
+  }
+
+  if (repo.mode === 'demo') {
+    await sleep(1800);
+    return {
+      ok: true,
+      requestId: createId('enr'),
+      sensorTemplateId: kind === 'fingerprint' ? Math.floor(Math.random() * 90) + 10 : undefined,
+      uid: kind === 'rfid' ? `UID-${Math.floor(Math.random() * 8000) + 1000}` : undefined,
+      message: kind === 'fingerprint'
+        ? 'DEMO: enrollment simulated. No fingerprint was captured.'
+        : 'DEMO: card read simulated. No physical RFID card was scanned.',
+      simulated: true,
+    };
+  }
+
+  if (repo.mode === 'supabase') {
+    try {
+      const { data, error } = await supabase.functions.invoke('request-enrollment', {
+        body: { deviceId: device.deviceId, kind, label },
+      });
+
+      if (error) {
+        throw new Error(await edgeFunctionErrorMessage(error, 'The secure enrollment request failed.'));
+      }
+
+      const result = data as {
+        success?: boolean;
+        commandId?: string;
+        deviceId?: string;
+        expiresAt?: string;
+        error?: string;
+      } | null;
+
+      if (
+        !result?.success ||
+        !result.commandId ||
+        !result.expiresAt ||
+        result.deviceId !== device.deviceId
+      ) {
+        throw new Error(result?.error || 'The server did not return a valid enrollment command.');
+      }
+
+      const expiresAt = new Date(result.expiresAt).getTime();
+      if (!Number.isFinite(expiresAt)) {
+        throw new Error('The server returned an invalid enrollment expiry time.');
+      }
+
+      const deadline = expiresAt + 5000;
+      let readErrors = 0;
+
+      while (Date.now() < deadline) {
+        await sleep(750);
+
+        const { data: record, error: readError } = await supabase
+          .from('app_records')
+          .select('payload')
+          .eq('collection_name', 'enrollmentCommands')
+          .eq('record_id', result.commandId)
+          .maybeSingle();
+
+        if (readError) {
+          readErrors += 1;
+          if (readErrors >= 5) {
+            throw new Error(`Could not check enrollment status: ${readError.message}`);
+          }
+          continue;
+        }
+        readErrors = 0;
+
+        const payload = (record?.payload ?? {}) as Record<string, unknown>;
+        const status = String(payload.status ?? '');
+
+        if (status === 'completed') {
+          const uid = typeof payload.uid === 'string' ? payload.uid : undefined;
+          const sensorTemplateId = Number(payload.sensorTemplateId);
+
+          if (kind === 'rfid' && !uid) {
+            throw new Error('The controller reported success but did not return an RFID UID.');
+          }
+
+          if (
+            kind === 'fingerprint' &&
+            (!Number.isInteger(sensorTemplateId) || sensorTemplateId < 1 || sensorTemplateId > 127)
+          ) {
+            throw new Error('The controller reported success but did not return a valid fingerprint template ID.');
+          }
+
+          return {
+            ok: true,
+            requestId: result.commandId,
+            uid: kind === 'rfid' ? uid : undefined,
+            sensorTemplateId: kind === 'fingerprint' ? sensorTemplateId : undefined,
+            message: 'Enrollment confirmed by the controller.',
+            simulated: false,
+          };
+        }
+
+        if (status === 'failed' || status === 'expired') {
+          const errorCode = typeof payload.errorCode === 'string' ? payload.errorCode : '';
+          const normalizedCode = errorCode.toLowerCase();
+          const message = status === 'expired'
+            ? 'The enrollment request expired before the controller completed it.'
+            : normalizedCode === 'duplicate-fingerprint'
+              ? 'This finger is already stored in the sensor. Use “Reconcile fingerprint sensor” to remove leftover templates, then try again.'
+              : normalizedCode === 'duplicate-card' || normalizedCode === 'duplicate-rfid'
+                ? 'This card is already stored on the controller. Use “Reconcile RFID sensor” to remove stale entries, then try again.'
+              : normalizedCode.includes('limit')
+                ? 'The controller reported its credential storage or request limit is full. Clear unused cards or fingerprints and try again.'
+                : `The controller could not complete enrollment${errorCode ? ` (${errorCode})` : ''}.`;
+          return {
+            ok: false,
+            requestId: result.commandId,
+            message,
+            simulated: false,
+          };
+        }
+      }
+
+      return {
+        ok: false,
+        requestId: result.commandId,
+        message: 'No enrollment confirmation was received before the request expired. Check the controller and try again.',
+        simulated: false,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        message: error instanceof Error ? error.message : 'Enrollment request failed.',
+        simulated: false,
+      };
+    }
+  }
+
+  throw new Error('Unsupported repository mode.');
+}
+
+export interface CredentialDeleteOutcome {
+  ok: boolean;
+  message: string;
+  simulated: boolean;
+}
+
+/**
+ * Asks the controller to delete a stored credential (or every credential of a
+ * kind). The website record must only be removed after this is confirmed: the
+ * R307S template and the NVS card list live on the device itself.
+ */
+export async function performCredentialDelete(options: {
+  repo: Repository;
+  device: Device;
+  kind: 'rfid' | 'fingerprint';
+  target: 'single' | 'all';
+  uid?: string;
+  sensorTemplateId?: number;
+  /**
+   * Defaults to true. `false` returns as soon as the controller command exists,
+   * which lets a user delete queue every credential quickly. The command row is
+   * durable and the heartbeat delivers it, so the hardware catch-up does not
+   * need to block the delete.
+   */
+  waitForAck?: boolean;
+}): Promise<CredentialDeleteOutcome> {
+  const { repo, device, kind, target, uid, sensorTemplateId } = options;
+
+  if (repo.mode === 'demo') {
+    await sleep(700);
+    return { ok: true, message: 'DEMO: credential deletion simulated.', simulated: true };
+  }
+
+  if (repo.mode !== 'supabase') {
+    return {
+      ok: false,
+      message: 'Deleting a physical credential requires the Supabase backend.',
+      simulated: false,
+    };
+  }
+
+  if (device.status !== 'online') {
+    return {
+      ok: false,
+      message: 'The controller is offline, so the credential could not be deleted from the sensor. Nothing was removed.',
+      simulated: false,
+    };
+  }
+
+  const capability = kind === 'fingerprint'
+    ? device.capabilities.fingerprintEnrollment
+    : device.capabilities.rfidEnrollment;
+
+  if (!capability) {
+    return {
+      ok: false,
+      message: 'This controller firmware does not support remote credential deletion.',
+      simulated: false,
+    };
+  }
+
+  try {
+    const { data, error } = await invokeCredentialCommand({
+      deviceId: device.deviceId,
+      kind,
+      action: target === 'all' ? 'clear' : 'delete',
+      uid: kind === 'rfid' ? uid : undefined,
+      sensorTemplateId: kind === 'fingerprint' ? sensorTemplateId : undefined,
+    });
+
+    if (error) {
+      throw new Error(await edgeFunctionErrorMessage(error, 'The secure delete request failed.'));
+    }
+
+    const result = data as {
+      success?: boolean;
+      commandId?: string;
+      expiresAt?: string;
+      error?: string;
+    } | null;
+
+    if (!result?.success || !result.commandId || !result.expiresAt) {
+      throw new Error(result?.error || 'The server did not return a valid delete command.');
+    }
+
+    const expiry = Date.parse(result.expiresAt);
+    if (!Number.isFinite(expiry)) throw new Error('The server returned an invalid delete expiry time.');
+
+    if (options.waitForAck === false) {
+      return {
+        ok: true,
+        message: 'The controller deletion was queued and will run on its next heartbeat.',
+        simulated: false,
+      };
+    }
+
+    const deadline = expiry + 5000;
+    let readErrors = 0;
+
+    while (Date.now() < deadline) {
+      await sleep(500);
+
+      const { data: record, error: readError } = await supabase
+        .from('app_records')
+        .select('payload')
+        .eq('collection_name', 'enrollmentCommands')
+        .eq('record_id', result.commandId)
+        .maybeSingle();
+
+      if (readError) {
+        readErrors += 1;
+        if (readErrors >= 5) {
+          throw new Error(`Could not check deletion status: ${readError.message}`);
+        }
+        continue;
+      }
+      readErrors = 0;
+
+      const payload = (record?.payload ?? {}) as Record<string, unknown>;
+      const status = String(payload.status ?? '');
+
+      if (status === 'completed') {
+        return {
+          ok: true,
+          message: target === 'all'
+            ? 'The controller deleted every stored credential of this type.'
+            : 'The controller deleted the stored credential.',
+          simulated: false,
+        };
+      }
+
+      if (status === 'failed' || status === 'expired') {
+        const errorCode = typeof payload.errorCode === 'string' ? payload.errorCode : '';
+        return {
+          ok: false,
+          message: status === 'expired'
+            ? 'The delete request expired before the controller completed it. The record was kept.'
+            : `The controller could not delete the credential${errorCode ? ` (${errorCode})` : ''}. The record was kept.`,
+          simulated: false,
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      message: 'The controller did not confirm the deletion in time. The record was kept; try again.',
+      simulated: false,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      message: error instanceof Error ? error.message : 'The delete request failed.',
+      simulated: false,
+    };
+  }
+}
+
+export { isDemoMode };

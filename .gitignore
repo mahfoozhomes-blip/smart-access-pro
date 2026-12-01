@@ -1,0 +1,21 @@
+node_modules
+dist
+dist-ssr
+.env
+.env.local
+.env.*.local
+*.local
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+functions/lib
+functions/node_modules
+firebase-debug.log
+*.tsbuildinfo
+coverage
+
+# Supabase CLI local link state (project ref, pooler URL, versions)
+supabase/.temp/
+
+.device-token.txt
+.device-token-hash.txt
