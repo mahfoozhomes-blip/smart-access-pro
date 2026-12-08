@@ -16,12 +16,18 @@ import { formatDateTime, relativeTime, formatTime } from '../lib/format';
 import { authorizeUnlock, canAccessEntrance } from '../lib/permissions';
 import type { Device, UnlockCommand } from '../lib/types';
 import { unlockResultLabel } from '../lib/unlock';
-import type { UnlockOutcome } from '../services/unlockService';
+import { warmUnlockFunction, type UnlockOutcome } from '../services/unlockService';
 import { useAuth, useData } from '../state/AppProvider';
 
 export function RemoteAccess() {
-  const { user, demoMode } = useAuth();
+  const { user, demoMode, mode } = useAuth();
   const data = useData();
+
+  // Warm the unlock function while this screen is open, so the tap does not
+  // wait for a cold isolate to boot (that boot lands on the tap otherwise).
+  useEffect(() => {
+    if (mode === 'supabase') warmUnlockFunction();
+  }, [mode]);
 
   const devices = useMemo(
     () => data.devices.filter((device) => canAccessEntrance(user, device.entranceId)),

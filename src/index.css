@@ -399,6 +399,39 @@
     border-bottom-width: 1px;
   }
 
+  /* ---- live camera frame ---------------------------------------------- */
+  /* The feed lives entirely inside its box: whole frame visible, no inner
+     scrollbars. Enlarging (fullscreen) fills the viewport. */
+  .camera-frame {
+    overflow: hidden;
+  }
+
+  .camera-frame>video,
+  .camera-frame>canvas,
+  .camera-frame>iframe {
+    display: block;
+    width: 100%;
+    height: 100%;
+    max-width: 100%;
+    max-height: 100%;
+    border: 0;
+    overflow: hidden;
+    background-color: #000;
+  }
+
+  /* Native players letterbox the whole sensor frame. Never crop it, whatever
+     the box or the stream resolution is — same field of view as fullscreen. */
+  .camera-frame video,
+  .camera-frame canvas {
+    width: 100%;
+    height: 100%;
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain !important;
+    object-position: center;
+    background-color: #000;
+  }
+
   /* Slow sensor sweep across the live view. */
   .scanline::after {
     content: '';
@@ -619,4 +652,17 @@
   .card:hover {
     transform: none;
   }
+}
+
+/* Unlayered so it outranks Tailwind's aspect/rounded/border utilities when the
+   live view is enlarged to full screen. */
+.camera-frame:fullscreen {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  aspect-ratio: auto;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
 }

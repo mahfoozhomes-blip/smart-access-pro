@@ -78,19 +78,10 @@ Deno.serve(async (req: Request) => {
       auth: { autoRefreshToken: false, persistSession: false },
     });
 
-    // The session check is a network call to Supabase Auth. Starting the
-    // profile read beside it removes one serial round trip from every tap, and
-    // the result is only trusted when the verified id matches the claim it was
-    // fetched for.
-    const claimedId = decodeJwtSubject(authorization.slice("Bearer ".length));
-    const earlyProfile = claimedId
-      ? admin.from("profiles").select(PROFILE_COLUMNS).eq("id", claimedId).maybeSingle()
-      : null;
-
-    const { data: authData, error: authError } = await userClient.auth.getUser();
-    if (authError || !authData.user) return reply({ error: "Invalid user session" }, 401);
-    const authUser = authData.user;
-
+    // The body is parsed before the session check: parsing is local work, and
+    // reading it first lets the controller lookup start while Supabase Auth is
+    // still verifying the token. The lookup result is only used once the token
+    // is verified, so starting it early exposes nothing.
     let body: Record<string, unknown>;
     try {
       body = await req.json();
@@ -100,25 +91,44 @@ Deno.serve(async (req: Request) => {
     const deviceId = body.deviceId;
     if (!validId(deviceId)) return reply({ error: "Invalid device ID" }, 400);
 
-    // These three reads do not depend on each other. Starting them together
-    // removes sequential round trips from the tap-to-command path, which is the
-    // part of remote unlock the backend controls.
-    const deviceLookup = admin
-      .from("app_records")
-      .select("payload")
-      .eq("collection_name", "devices")
-      .eq("record_id", deviceId)
-      .maybeSingle();
+    // A PostgREST builder only issues its request when it is awaited or handed
+    // to Promise.all. Wrapping it in Promise.resolve here is what actually
+    // starts the HTTP call now, so the read is in flight while Supabase Auth
+    // verifies the token instead of starting after it.
+    const deviceLookup = Promise.resolve(
+      admin
+        .from("app_records")
+        .select("payload")
+        .eq("collection_name", "devices")
+        .eq("record_id", deviceId)
+        .maybeSingle(),
+    );
+
+    // The session check is a network call to Supabase Auth. Starting the
+    // profile read beside it removes one serial round trip from every tap, and
+    // the result is only trusted when the verified id matches the claim it was
+    // fetched for.
+    const claimedId = decodeJwtSubject(authorization.slice("Bearer ".length));
+    const earlyProfile = claimedId
+      ? Promise.resolve(admin.from("profiles").select(PROFILE_COLUMNS).eq("id", claimedId).maybeSingle())
+      : null;
+
+    const { data: authData, error: authError } = await userClient.auth.getUser();
+    if (authError || !authData.user) return reply({ error: "Invalid user session" }, 401);
+    const authUser = authData.user;
+
     // Only the last minute can affect the rate limit, and only this user's rows.
     // Narrowing the read keeps the critical path short instead of pulling the
     // account's whole command history on every tap.
-    const recentLookup = admin
-      .from("app_records")
-      .select("payload")
-      .eq("collection_name", "unlockCommands")
-      .eq("owner_uid", authUser.id)
-      .gte("updated_at", new Date(Date.now() - 60_000).toISOString())
-      .limit(20);
+    const recentLookup = Promise.resolve(
+      admin
+        .from("app_records")
+        .select("payload")
+        .eq("collection_name", "unlockCommands")
+        .eq("owner_uid", authUser.id)
+        .gte("updated_at", new Date(Date.now() - 60_000).toISOString())
+        .limit(20),
+    );
 
     const profileLookup = earlyProfile && claimedId === authUser.id
       ? earlyProfile
@@ -148,20 +158,39 @@ Deno.serve(async (req: Request) => {
     // Evaluating it here, on the server clock at request time, stops a signed-in
     // session or a cached page from unlocking after the end date has passed.
     const tenantId = typeof profile.tenant_id === "string" ? profile.tenant_id : "";
-    if (tenantId) {
-      const { data: tenantRecord, error: tenantError } = await admin
-        .from("app_records")
-        .select("payload")
-        .eq("collection_name", "tenants")
-        .eq("record_id", tenantId)
-        .maybeSingle();
+    // The tenancy record, the controller record and the recent-command list are
+    // independent of each other, so all three are awaited together. The tenancy
+    // read used to be a separate serial round trip sitting directly between the
+    // tap and the queued command, which is exactly the latency this path must
+    // not spend.
+    const tenantLookup = tenantId
+      ? Promise.resolve(
+        admin
+          .from("app_records")
+          .select("payload")
+          .eq("collection_name", "tenants")
+          .eq("record_id", tenantId)
+          .maybeSingle(),
+      )
+      : null;
 
-      if (tenantError) {
-        console.error("Tenant lookup failed:", tenantError);
+    const [deviceResult, rateResult, tenantResultRaw] = await Promise.all([
+      deviceLookup,
+      recentLookup,
+      tenantLookup ?? Promise.resolve(null),
+    ]);
+    const tenantResult = tenantResultRaw as {
+      data?: { payload?: unknown } | null;
+      error?: unknown;
+    } | null;
+
+    if (tenantId) {
+      if (tenantResult?.error) {
+        console.error("Tenant lookup failed:", tenantResult.error);
         return reply({ error: "Could not verify the access period" }, 500);
       }
 
-      const tenant = (tenantRecord?.payload ?? null) as Record<string, unknown> | null;
+      const tenant = (tenantResult?.data?.payload ?? null) as Record<string, unknown> | null;
       if (!tenant) return reply({ error: "The access period could not be verified" }, 403);
       if (tenant.status !== "active") {
         return reply({ error: "Your access has been revoked. Contact the owner." }, 403);
@@ -178,12 +207,8 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    // The device record and the recent-command list are independent, so read
-    // them together instead of adding a second serial round trip to every tap.
-    const [{ data: deviceRecord, error: deviceError }, { data: recentRows, error: rateError }] = await Promise.all([
-      deviceLookup,
-      recentLookup,
-    ]);
+    const { data: deviceRecord, error: deviceError } = deviceResult;
+    const { data: recentRows, error: rateError } = rateResult;
     if (deviceError) {
       console.error("Device lookup failed:", deviceError);
       return reply({ error: "Device lookup failed" }, 500);

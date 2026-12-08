@@ -102,21 +102,48 @@ export interface UnlockOutcome {
 }
 
 let unlockFunctionWarmed = false;
+let unlockFunctionPingTimer: number | null = null;
+/** An idle isolate is reclaimed after a few minutes; re-ping well inside that. */
+const UNLOCK_WARM_INTERVAL_MS = 60_000;
+
+function pingUnlockFunction(): void {
+  if (!supabaseUrl) return;
+  // A preflight-shaped OPTIONS can be answered by the API gateway without ever
+  // running the function code, which would leave the isolate cold. A body-less
+  // POST always reaches the function: it answers 401 at the sign-in check before
+  // any database work, which is enough to boot the isolate for the next tap.
+  void fetch(`${supabaseUrl.replace(/\/+$/, '')}/functions/v1/request-unlock`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', apikey: supabasePublishableKey },
+    body: '{}',
+  }).catch(() => {
+    // A warm-up failure is irrelevant: the real request reports its own errors.
+  });
+}
 
 /**
  * Supabase Edge Functions run cold after a few idle minutes, and a cold start
- * lands entirely on the first tap of the day. An unauthenticated OPTIONS request
+ * lands entirely on the tap that follows it. An unauthenticated OPTIONS request
  * costs the backend nothing (the function answers before touching the database)
- * and starts the isolate, so the real request is served warm.
+ * and starts the isolate. The screen that offers the unlock warms it on mount,
+ * then keeps it warm for as long as it stays open, so a tap after a few idle
+ * minutes does not pay the boot either — only the warm request path remains
+ * between the tap and the queued command.
  */
 export function warmUnlockFunction(): void {
-  if (unlockFunctionWarmed || !supabaseUrl) return;
-  unlockFunctionWarmed = true;
-  void fetch(`${supabaseUrl.replace(/\/+$/, '')}/functions/v1/request-unlock`, {
-    method: 'OPTIONS',
-    headers: { apikey: supabasePublishableKey },
-  }).catch(() => {
-    // A warm-up failure is irrelevant: the real request reports its own errors.
+  if (!supabaseUrl) return;
+  if (!unlockFunctionWarmed) {
+    unlockFunctionWarmed = true;
+    pingUnlockFunction();
+  }
+  if (unlockFunctionPingTimer !== null || typeof window === 'undefined') return;
+  unlockFunctionPingTimer = window.setInterval(() => {
+    // A hidden tab cannot be tapped, so do not spend background requests on it;
+    // the visibility listener below refreshes the isolate when it is shown.
+    if (document.visibilityState === 'visible') pingUnlockFunction();
+  }, UNLOCK_WARM_INTERVAL_MS);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') pingUnlockFunction();
   });
 }
 

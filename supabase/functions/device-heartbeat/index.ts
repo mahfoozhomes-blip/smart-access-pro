@@ -739,11 +739,33 @@ Deno.serve(async (req: Request) => {
     });
 
     const presentedHash = await sha256(deviceToken);
-    const { data: credential, error: credentialError } = await admin
-      .from("device_credentials")
-      .select("token_hash")
-      .eq("device_id", deviceId)
-      .maybeSingle();
+    // The credential check and the controller read are independent, so both are
+    // started together: the controller row is needed on every beat and this
+    // removes one serial round trip from every poll. The controller row is only
+    // used after the token below verifies, so starting its read early exposes
+    // nothing; a request with a bad token discards it.
+    const credentialLookup = Promise.resolve(
+      admin
+        .from("device_credentials")
+        .select("token_hash")
+        .eq("device_id", deviceId)
+        .maybeSingle(),
+    );
+    const deviceLookup = Promise.resolve(
+      admin
+        .from("app_records")
+        .select("payload,owner_uid,entrance_id")
+        .eq("collection_name", "devices")
+        .eq("record_id", deviceId)
+        .maybeSingle(),
+    );
+
+    const [credentialResult, deviceResult] = await Promise.all([
+      credentialLookup,
+      deviceLookup,
+    ]);
+    const credential = credentialResult.data;
+    const credentialError = credentialResult.error;
 
     if (credentialError) {
       console.error("Device credential lookup failed:", credentialError);
@@ -753,12 +775,8 @@ Deno.serve(async (req: Request) => {
       return reply({ error: "Device authentication failed" }, 401);
     }
 
-    const { data: deviceRecord, error: deviceReadError } = await admin
-      .from("app_records")
-      .select("payload,owner_uid,entrance_id")
-      .eq("collection_name", "devices")
-      .eq("record_id", deviceId)
-      .maybeSingle();
+    const deviceRecord = deviceResult.data;
+    const deviceReadError = deviceResult.error;
 
     if (deviceReadError) {
       console.error("Controller lookup failed:", deviceReadError);
@@ -790,18 +808,26 @@ Deno.serve(async (req: Request) => {
     //
     // Never look for a command on a beat that acknowledges one, and never while
     // the relay is already released: the firmware is busy with the current cycle.
+    //
+    // Promise.resolve is required, not decoration: a PostgREST builder only
+    // sends its request when it is awaited or adopted by a promise, so the bare
+    // builder assigned here issued nothing and this query really ran at the
+    // final await, after the device write. Wrapping it starts the HTTP call now,
+    // so it overlaps the rest of the beat.
     const pendingUnlockPromise =
       body.acknowledgement || body.ackOnly === true || lockState === "unlocked" ||
         ((oldDevice.capabilities ?? {}) as Record<string, unknown>).remoteUnlock !== true
         ? null
-        : admin
-          .from("app_records")
-          .select("record_id,payload")
-          .eq("collection_name", "unlockCommands")
-          .filter("payload->>deviceId", "eq", deviceId)
-          .filter("payload->>status", "eq", "pending")
-          .order("updated_at", { ascending: true })
-          .limit(5);
+        : Promise.resolve(
+          admin
+            .from("app_records")
+            .select("record_id,payload")
+            .eq("collection_name", "unlockCommands")
+            .filter("payload->>deviceId", "eq", deviceId)
+            .filter("payload->>status", "eq", "pending")
+            .order("updated_at", { ascending: true })
+            .limit(5),
+        );
 
     const updatedDevice: Record<string, unknown> = {
       ...oldDevice,
@@ -2126,8 +2152,12 @@ Deno.serve(async (req: Request) => {
       // value the backend stamps into remote-unlock commands.
       unlockDurationMs: (() => {
         const configured = Number(updatedDevice.unlockDurationMs ?? 3000);
-        return Number.isInteger(configured) && configured >= 500 && configured <= 10000
-          ? configured
+        // Same normalisation the remote-unlock command uses (round + clamp), so
+        // the value echoed for local unlocks can never differ from the one the
+        // controller receives with a command: a non-integer stored value used to
+        // fall back to 3000 here while the command carried the rounded value.
+        return Number.isFinite(configured)
+          ? Math.min(Math.max(Math.round(configured), 500), 10_000)
           : 3000;
       })(),
       maxUnlockDurationMs: 10_000,

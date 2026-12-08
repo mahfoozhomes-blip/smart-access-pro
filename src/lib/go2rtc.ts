@@ -91,17 +91,34 @@ function parseViewer(
   raw: string | null | undefined,
 ): { apiUrl: string; src: string } | null {
   if (!raw) return null;
+  const value = raw.trim();
+  // The newer go2rtc UI keeps the selection in the hash: `#/stream/<name>`.
+  const hashSrc = decodeSrc(value.match(/#\/?(?:streams?|webrtc)\/([^/?#&]+)/i)?.[1]);
   try {
-    const url = new URL(raw, window.location.origin);
+    const url = new URL(value, window.location.origin);
     if (!/^https?:$/.test(url.protocol)) return null;
-    const isGo2rtcPage = /\/(?:stream|webrtc)\.html$/i.test(url.pathname);
-    if (!isGo2rtcPage) return null;
-    const src = (url.searchParams.get('src') ?? '').trim();
+    const querySrc = (url.searchParams.get('src') ?? '').trim();
+    const src = querySrc || hashSrc;
     if (!src) return null;
-    const basePath = url.pathname.replace(/\/[^/]*$/, '');
+    const path = url.pathname;
+    const isViewerPage =
+      /\/(?:stream|webrtc)\.html$/i.test(path) ||
+      /\.html?$/i.test(path) ||
+      Boolean(hashSrc);
+    if (!isViewerPage) return null;
+    const basePath = path.replace(/\/[^/]*$/, '');
     return { apiUrl: `${url.origin}${basePath}`, src };
   } catch {
     return null;
+  }
+}
+
+function decodeSrc(value: string | undefined): string {
+  if (!value) return '';
+  try {
+    return decodeURIComponent(value).trim();
+  } catch {
+    return value.trim();
   }
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Icon, type IconName } from '../components/Icon';
 import {
@@ -13,6 +13,7 @@ import {
   useToast,
 } from '../components/ui';
 import { formatDate, formatDateTime, formatTime, relativeTime } from '../lib/format';
+import { Go2rtcSession, resolveGo2rtcTarget, type Go2rtcTarget } from '../lib/go2rtc';
 import { authorizeUnlock, canAccessEntrance, ROLE_SHORT } from '../lib/permissions';
 import { visibleCameras, visibleDevices, visibleEvents } from '../lib/scope';
 import type { AppUser, CameraConfig, Device } from '../lib/types';
@@ -405,16 +406,104 @@ function LiveBadge({ camera }: { camera?: CameraConfig }) {
   return <Badge tone="demo">Demo preview</Badge>;
 }
 
+/**
+ * A muted, read-only go2rtc preview rendered into a native <video>. The gateway
+ * viewer page sizes its own video, which crops the frame inside a small card;
+ * the direct session letterboxes it with `object-contain` exactly like the
+ * enlarged live view.
+ */
+function DirectPreview({ target }: { target: Go2rtcTarget }) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const session = new Go2rtcSession(target, video, null, () => undefined);
+    session.setMuted(true);
+    session.connect();
+    return () => session.close();
+  }, [target.apiUrl, target.src]);
+
+  return (
+    <video
+      ref={videoRef}
+      className="h-full w-full object-contain"
+      playsInline
+      autoPlay
+      muted
+    />
+  );
+}
+
+/**
+ * Gateway viewer pages (go2rtc, MediaMTX, camera web UIs) lay their player out
+ * for a desktop viewport, so embedding one in a card-sized iframe shows only
+ * the top-left corner of the camera frame. Give the page a full 1080p viewport
+ * and scale the whole thing down into the card: the complete, uncropped frame
+ * stays visible instead of being clipped.
+ */
+const EMBED_VIEWPORT = { width: 1920, height: 1080 };
+
+function ScaledEmbed({ src, title }: { src?: string; title: string }) {
+  const frameRef = useRef<HTMLDivElement | null>(null);
+  const [scale, setScale] = useState(0);
+
+  useLayoutEffect(() => {
+    const node = frameRef.current;
+    if (!node) return;
+    const update = () => {
+      const width = node.clientWidth;
+      if (width > 0) setScale(width / EMBED_VIEWPORT.width);
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', update);
+      return () => window.removeEventListener('resize', update);
+    }
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <div ref={frameRef} className="absolute inset-0 overflow-hidden bg-black">
+      <iframe
+        src={src}
+        title={title}
+        scrolling="no"
+        allow="autoplay; fullscreen; picture-in-picture"
+        referrerPolicy="no-referrer"
+        style={{
+          display: 'block',
+          width: EMBED_VIEWPORT.width,
+          height: EMBED_VIEWPORT.height,
+          border: 0,
+          overflow: 'hidden',
+          background: '#000',
+          transform: `scale(${scale})`,
+          transformOrigin: 'top left',
+        }}
+      />
+    </div>
+  );
+}
+
 export function CameraPreview({ camera }: { camera?: CameraConfig }) {
   const playable = Boolean(camera?.streamConfigured && camera.viewerUrl);
+  const directTarget = camera ? resolveGo2rtcTarget(camera) : null;
 
   if (camera && playable) {
     return (
-      <div className="hud scanline relative aspect-[2/1] w-full overflow-hidden rounded-xl bg-[#05070c]">
-        {camera.protocol === 'hls' ? (
+      <div className="camera-frame hud scanline relative aspect-video w-full overflow-hidden rounded-xl bg-[#05070c]">
+        {directTarget ? (
+          <DirectPreview
+            key={`${directTarget.apiUrl}|${directTarget.src}`}
+            target={directTarget}
+          />
+        ) : camera.protocol === 'hls' ? (
           <video
             key={camera.viewerUrl ?? camera.cameraId}
-            className="h-full w-full object-cover"
+            className="h-full w-full object-contain"
             src={camera.viewerUrl ?? undefined}
             controls
             muted
@@ -422,13 +511,10 @@ export function CameraPreview({ camera }: { camera?: CameraConfig }) {
             preload="metadata"
           />
         ) : (
-          <iframe
+          <ScaledEmbed
             key={camera.viewerUrl ?? camera.cameraId}
             src={camera.viewerUrl ?? undefined}
             title={`${camera.name} live view`}
-            className="h-full w-full border-0"
-            allow="autoplay; fullscreen; picture-in-picture"
-            referrerPolicy="no-referrer"
           />
         )}
         <span className="mono absolute bottom-2 right-2 z-[3] rounded bg-black/70 px-1.5 py-0.5 text-[9.5px] font-medium uppercase tracking-[0.12em] text-white/85">

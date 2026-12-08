@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Icon } from '../components/Icon';
 import {
@@ -368,7 +368,7 @@ export function Cameras() {
       <div className="mx-auto max-w-[880px]">
         <div
           ref={panelRef}
-          className="hud relative aspect-video w-full overflow-hidden rounded-2xl border border-[#122B4D] bg-[#05080e] shadow-card"
+          className="camera-frame hud relative aspect-video w-full overflow-hidden rounded-2xl border border-[#122B4D] bg-[#05080e] shadow-card"
         >
           {!camera && (
             <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
@@ -401,7 +401,7 @@ export function Cameras() {
                 <video
                   key={`direct-${camera.cameraId}`}
                   ref={videoRef}
-                  className="h-full w-full object-cover"
+                  className="h-full w-full object-contain"
                   playsInline
                   autoPlay
                   muted={!speakerOn}
@@ -412,7 +412,7 @@ export function Cameras() {
                 <video
                   key={camera.viewerUrl ?? camera.cameraId}
                   ref={videoRef}
-                  className="h-full w-full object-cover"
+                  className="h-full w-full object-contain"
                   src={camera.viewerUrl ?? undefined}
                   controls
                   playsInline
@@ -424,14 +424,11 @@ export function Cameras() {
                   onVolumeChange={(event) => setSpeakerOn(!event.currentTarget.muted)}
                 />
               ) : (
-                <iframe
+                <ScaledEmbed
                   key={iframeSrc ?? camera.cameraId}
-                  ref={iframeRef}
                   src={iframeSrc}
                   title={`${camera.name} live view`}
-                  className="h-full w-full border-0"
-                  allow="autoplay; fullscreen; picture-in-picture; microphone"
-                  referrerPolicy="no-referrer"
+                  iframeRef={iframeRef}
                   onLoad={() => setLoading(false)}
                 />
               )}
@@ -776,6 +773,85 @@ export function Cameras() {
         busy={deleteBusy}
         onConfirm={() => void handleDelete()}
         onCancel={() => setDeleting(null)}
+      />
+    </div>
+  );
+}
+
+/**
+ * Gateway viewer pages (go2rtc, MediaMTX, camera web UIs) lay their player out
+ * for a desktop viewport. At card size an embedded page shows only the top-left
+ * corner of the camera frame, and an enlarged iframe can push part of the page
+ * outside its box. Render the page at a fixed 1080p viewport and scale the whole
+ * page to fit the player: the complete, uncropped frame stays visible in the
+ * normal view and in the enlarged (fullscreen) view, with no scrollbars.
+ */
+const EMBED_VIEWPORT = { width: 1920, height: 1080 };
+
+function ScaledEmbed({
+  src,
+  title,
+  iframeRef,
+  onLoad,
+}: {
+  src?: string;
+  title: string;
+  iframeRef: { current: HTMLIFrameElement | null };
+  onLoad: () => void;
+}) {
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const [box, setBox] = useState({ width: 0, height: 0 });
+
+  useLayoutEffect(() => {
+    const node = boxRef.current;
+    if (!node) return;
+    const update = () => {
+      const width = node.clientWidth;
+      const height = node.clientHeight;
+      if (width <= 0 || height <= 0) return;
+      setBox((prev) =>
+        prev.width === width && prev.height === height ? prev : { width, height },
+      );
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', update);
+      return () => window.removeEventListener('resize', update);
+    }
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  // Contain-fit: a 16:9 player fills exactly, a taller or wider box (enlarged
+  // view) letterboxes the page instead of cropping it.
+  const scale =
+    box.width > 0 && box.height > 0
+      ? Math.min(box.width / EMBED_VIEWPORT.width, box.height / EMBED_VIEWPORT.height)
+      : 0;
+  const offsetX = (box.width - EMBED_VIEWPORT.width * scale) / 2;
+  const offsetY = (box.height - EMBED_VIEWPORT.height * scale) / 2;
+
+  return (
+    <div ref={boxRef} className="absolute inset-0 overflow-hidden bg-black">
+      <iframe
+        ref={iframeRef}
+        src={src}
+        title={title}
+        scrolling="no"
+        allow="autoplay; fullscreen; picture-in-picture; microphone"
+        referrerPolicy="no-referrer"
+        onLoad={onLoad}
+        style={{
+          display: 'block',
+          width: EMBED_VIEWPORT.width,
+          height: EMBED_VIEWPORT.height,
+          border: 0,
+          overflow: 'hidden',
+          background: '#000',
+          transform: `translate(${offsetX}px, ${offsetY}px) scale(${scale})`,
+          transformOrigin: 'top left',
+        }}
       />
     </div>
   );
