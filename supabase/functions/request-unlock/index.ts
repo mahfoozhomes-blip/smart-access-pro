@@ -241,7 +241,7 @@ Deno.serve(async (req: Request) => {
     // the heartbeat advertises to the controller.
     const configuredDuration = Number(device.unlockDurationMs ?? 3000);
     const duration = Number.isFinite(configuredDuration)
-      ? Math.min(Math.max(Math.round(configuredDuration), 500), 10000)
+      ? Math.min(Math.max(Math.round(configuredDuration), 500), 20000)
       : 3000;
 
     // Conservative per-user rate check: maximum five requests in the last minute.

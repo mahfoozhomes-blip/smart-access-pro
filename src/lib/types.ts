@@ -93,6 +93,12 @@ export interface Device {
   /** True only when a physical door-position sensor is installed. */
   hasDoorSensor: boolean;
   unlockDurationMs: number;
+  /**
+   * Website Party Mode. While true the firmware holds the relay released and
+   * bypasses its auto-relock countdown until the flag is turned off again.
+   */
+  partyMode?: boolean;
+  partyModeUpdatedAt?: string | null;
   capabilities: DeviceCapabilities;
   ipAddress?: string | null;
   /** Last RFID/fingerprint inventory reported by the controller (for reconciliation). */

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Icon } from '../components/Icon';
 import {
@@ -28,6 +28,7 @@ import {
 import { formatDate } from '../lib/format';
 import { ROLES, ROLE_SHORT } from '../lib/permissions';
 import type { CredentialRole, FingerprintRecord, Role } from '../lib/types';
+import { cancelEnrollment } from '../services/unlockService';
 import type { EnrollmentOutcome } from '../services/unlockService';
 import { useAuth, useData } from '../state/AppProvider';
 
@@ -510,6 +511,8 @@ function AddFingerprintModal({ open, onClose }: { open: boolean; onClose: () => 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<EnrollmentOutcome | null>(null);
+  // The command the server queued for the running enrollment, if any.
+  const pendingCommand = useRef<string | null>(null);
 
   const eligibleDevices = data.devices.filter((device) => device.capabilities.fingerprintEnrollment);
   const onlineDevices = eligibleDevices.filter((device) => device.status === 'online');
@@ -527,6 +530,11 @@ function AddFingerprintModal({ open, onClose }: { open: boolean; onClose: () => 
   };
 
   const close = () => {
+    // Closing the dialog also stops the controller: the queued enrollment is
+    // cancelled, so the OLED leaves ENROLL MODE within a beat instead of
+    // waiting for its 90 second fallback timeout.
+    if (pendingCommand.current) void cancelEnrollment(pendingCommand.current);
+    pendingCommand.current = null;
     reset();
     onClose();
   };
@@ -552,8 +560,16 @@ function AddFingerprintModal({ open, onClose }: { open: boolean; onClose: () => 
     setBusy(true);
     setOutcome(null);
     try {
-      const result = await data.startEnrollment(device.deviceId, 'fingerprint', label.trim());
+      const result = await data.startEnrollment(
+        device.deviceId,
+        'fingerprint',
+        label.trim(),
+        (commandId) => {
+          pendingCommand.current = commandId;
+        },
+      );
       setOutcome(result);
+      if (result.ok) pendingCommand.current = null;
       if (!result.ok) {
         toast.error('Enrollment not completed', result.message);
         return;
@@ -619,7 +635,7 @@ function AddFingerprintModal({ open, onClose }: { open: boolean; onClose: () => 
       description="The admin starts enrolment; the controller captures the finger and stores the template locally."
       footer={
         <>
-          <Button variant="secondary" onClick={close} disabled={busy}>
+          <Button variant="secondary" onClick={close}>
             {outcome?.ok ? 'Done' : 'Cancel'}
           </Button>
           <Button onClick={() => void start()} loading={busy} disabled={!device || Boolean(outcome?.ok)}>

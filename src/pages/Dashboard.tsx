@@ -44,6 +44,7 @@ function AdminOverview({ user }: { user: AppUser }) {
   // wins afterwards, and a failure or denial reverts this immediately.
   const [optimistic, setOptimistic] = useState<'idle' | 'unlocking' | 'unlocked'>('idle');
   const optimisticTimer = useRef<number | null>(null);
+  const [partyBusy, setPartyBusy] = useState(false);
 
   const entrances = data.entrances.filter((entrance) => canAccessEntrance(user, entrance.entranceId));
   const devices = visibleDevices(user, data.devices);
@@ -78,7 +79,7 @@ function AdminOverview({ user }: { user: AppUser }) {
     setOptimistic('unlocked');
     optimisticTimer.current = window.setTimeout(
       () => setOptimistic('idle'),
-      Math.min(Math.max(durationMs, 500), 10_000) + 1_200,
+      Math.min(Math.max(durationMs, 500), 20_000) + 1_200,
     );
   };
 
@@ -127,6 +128,26 @@ function AdminOverview({ user }: { user: AppUser }) {
     } finally {
       setBusy(false);
       setPhase('idle');
+    }
+  };
+
+  const partyOn = device?.partyMode === true;
+
+  const handlePartyToggle = async () => {
+    if (!device || partyBusy) return;
+    setPartyBusy(true);
+    try {
+      await data.setPartyMode(device.deviceId, !partyOn);
+      toast.success(
+        !partyOn ? 'Party Mode is on' : 'Party Mode is off',
+        !partyOn
+          ? 'The door stays unlocked until you turn Party Mode off.'
+          : 'The lock is engaged and the normal auto-relock timer is back.',
+      );
+    } catch (err) {
+      toast.error('Could not change Party Mode', err instanceof Error ? err.message : undefined);
+    } finally {
+      setPartyBusy(false);
     }
   };
 
@@ -280,6 +301,12 @@ function AdminOverview({ user }: { user: AppUser }) {
                     : 'Sending unlock…'
                   : 'Unlock Door'}
             </Button>
+            <PartyModeToggle
+              checked={partyOn}
+              busy={partyBusy}
+              disabled={!device || !gate.allowed}
+              onChange={() => void handlePartyToggle()}
+            />
             <button
               type="button"
               onClick={() => navigate('/invitations')}
@@ -344,6 +371,86 @@ function AdminOverview({ user }: { user: AppUser }) {
 
       
     </div>
+  );
+}
+
+// Full-width Party Mode switch that sits directly under Unlock Door. The ON
+// state carries the animated festive background; OFF stays a quiet dark row.
+function PartyModeToggle({
+  checked,
+  busy,
+  disabled,
+  onChange,
+}: {
+  checked: boolean;
+  busy?: boolean;
+  disabled?: boolean;
+  onChange: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label="Party Mode: hold the door unlocked"
+      disabled={disabled || busy}
+      onClick={onChange}
+      className={[
+        'party-toggle relative flex h-12 w-full items-center gap-3 overflow-hidden rounded-xl border px-4 text-left text-[13.5px] font-semibold transition-colors duration-300 disabled:cursor-not-allowed disabled:opacity-60',
+        checked
+          ? 'party-toggle-on border-fuchsia-200/60 text-white'
+          : 'border-white/10 bg-[#0f1622] text-navy-800 hover:border-fuchsia-300/30',
+      ].join(' ')}
+    >
+      {checked && (
+        <span aria-hidden="true" className="party-art pointer-events-none absolute inset-0">
+          <span className="party-balloon party-balloon-1" />
+          <span className="party-balloon party-balloon-2" />
+          <span className="party-balloon party-balloon-3" />
+          <span className="party-spark party-spark-1" />
+          <span className="party-spark party-spark-2" />
+          <span className="party-spark party-spark-3" />
+          <span className="party-spark party-spark-4" />
+        </span>
+      )}
+      <span className="relative z-[1] flex min-w-0 flex-1 items-center gap-2">
+        <span
+          className={[
+            'inline-flex h-6 w-6 items-center justify-center rounded-full transition-colors duration-300',
+            checked ? 'bg-white/20 text-white' : 'bg-white/10 text-navy-500',
+          ].join(' ')}
+        >
+          <Icon name="activity" className="h-4 w-4" />
+        </span>
+        <span className="truncate">Party Mode</span>
+        <span
+          className={[
+            'mono rounded-full px-2 py-0.5 text-[9.5px] font-bold uppercase tracking-[0.14em] transition-colors duration-300',
+            checked
+              ? 'bg-white/25 text-white'
+              : 'bg-white/[0.06] text-navy-500',
+          ].join(' ')}
+        >
+          {busy ? '…' : checked ? 'On' : 'Off'}
+        </span>
+      </span>
+      <span
+        aria-hidden="true"
+        className={[
+          'relative z-[1] inline-flex h-[22px] w-[42px] shrink-0 items-center rounded-full border px-0.5 transition-colors duration-300',
+          checked
+            ? 'border-white/40 bg-white/30'
+            : 'border-white/10 bg-black/40',
+        ].join(' ')}
+      >
+        <span
+          className={[
+            'h-[17px] w-[17px] rounded-full bg-white shadow-[0_2px_6px_rgba(0,0,0,0.45)] transition-transform duration-300 ease-spring',
+            checked ? 'translate-x-[19px]' : 'translate-x-0',
+          ].join(' ')}
+        />
+      </span>
+    </button>
   );
 }
 

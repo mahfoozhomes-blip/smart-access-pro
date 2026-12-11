@@ -13,6 +13,19 @@ function reply(data: unknown, status = 200): Response {
   });
 }
 
+/**
+ * Runs housekeeping after the response is sent. The edge runtime keeps the
+ * isolate alive for this promise, so the work still completes without making
+ * the controller wait for it before it receives its command.
+ */
+function runAfterReply(job: Promise<unknown>): void {
+  const runtime = (globalThis as {
+    EdgeRuntime?: { waitUntil?: (promise: Promise<unknown>) => void };
+  }).EdgeRuntime;
+  if (runtime?.waitUntil) runtime.waitUntil(job);
+  else void job;
+}
+
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
@@ -841,18 +854,16 @@ Deno.serve(async (req: Request) => {
       inventory: readInventory(body.inventory),
     };
 
-    const { error: deviceUpdateError } = await admin
-      .from("app_records")
-      .update({ payload: updatedDevice, updated_at: nowIso })
-      .eq("collection_name", "devices")
-      .eq("record_id", deviceId);
-
-    if (deviceUpdateError) {
-      // Status/telemetry is informative only: a write failure (a transient
-      // outage, a locked row) must not keep the controller from polling for the
-      // command it is waiting on.
-      console.error("Controller heartbeat update failed:", deviceUpdateError);
-    }
+    // Telemetry only: start the write now and check it before the reply. Awaiting
+    // it here put one round trip in front of the pending-command claim, and that
+    // claim is the part of the beat the relay actually waits for.
+    const deviceUpdate = Promise.resolve(
+      admin
+        .from("app_records")
+        .update({ payload: updatedDevice, updated_at: nowIso })
+        .eq("collection_name", "devices")
+        .eq("record_id", deviceId),
+    ).then(({ error }) => error).catch((error) => error);
 
     // Telemetry only: do not make the controller wait for this write before it
     // receives its command. A failure here must never fail the heartbeat.
@@ -863,6 +874,50 @@ Deno.serve(async (req: Request) => {
       .then(({ error }) => {
         if (error) console.error("Device credential touch failed:", error);
       });
+
+    // A website user can close the enrollment dialog before presenting the
+    // credential. The dashboard marks that exact command cancelled, so the
+    // keepalive beat sent by a running enrollment answers with a cancel flag and
+    // the controller leaves enrollment mode at once. Without the flag it waited
+    // for its own 90 second fallback timeout. A command row that is missing, or
+    // that no longer matches this device and delivery nonce, is treated the same
+    // way: the controller must not keep waiting for a command the server does
+    // not know.
+    let enrollmentCancelled = false;
+    const runningEnrollment = body.enrolling;
+    if (
+      runningEnrollment &&
+      typeof runningEnrollment === "object" &&
+      !Array.isArray(runningEnrollment)
+    ) {
+      const running = runningEnrollment as Record<string, unknown>;
+      const runningCommandId = running.commandId;
+      const runningNonce = running.deliveryNonce;
+      if (
+        validId(runningCommandId) &&
+        typeof runningNonce === "string" &&
+        runningNonce.length >= 20
+      ) {
+        const { data: runningRecord, error: runningError } = await admin
+          .from("app_records")
+          .select("payload")
+          .eq("collection_name", "enrollmentCommands")
+          .eq("record_id", runningCommandId)
+          .maybeSingle();
+
+        if (runningError) {
+          console.error("Running enrollment lookup failed:", runningError);
+        } else {
+          const runningPayload = (runningRecord?.payload ?? null) as
+            | Record<string, unknown>
+            | null;
+          enrollmentCancelled = !runningPayload ||
+            runningPayload.deviceId !== deviceId ||
+            runningPayload.deliveryNonce !== runningNonce ||
+            runningPayload.status === "cancelled";
+        }
+      }
+    }
 
     let commandForDevice: Record<string, unknown> | null = null;
 
@@ -938,11 +993,7 @@ Deno.serve(async (req: Request) => {
           });
           // Keep the response off this write, but let the runtime finish it after
           // the reply instead of dropping it with the isolate.
-          const runtime = (globalThis as {
-            EdgeRuntime?: { waitUntil?: (promise: Promise<unknown>) => void };
-          }).EdgeRuntime;
-          if (runtime?.waitUntil) runtime.waitUntil(job);
-          else void job;
+          runAfterReply(job);
         };
 
         // The requester's account and access window are re-checked at delivery.
@@ -978,7 +1029,7 @@ Deno.serve(async (req: Request) => {
             updatedDevice.unlockDurationMs ?? pending.unlockDurationMs ?? 3000,
           );
           const duration = Number.isFinite(configuredDuration)
-            ? Math.min(Math.max(Math.round(configuredDuration), 500), 10_000)
+            ? Math.min(Math.max(Math.round(configuredDuration), 500), 20_000)
             : 3000;
           const nonce = crypto.randomUUID();
 
@@ -1190,13 +1241,35 @@ Deno.serve(async (req: Request) => {
     if (ownerUid && entranceId) {
       try {
         // Permanent-deletion markers live on the entrance record (the dashboard
-        // writes them there, and a heartbeat never rewrites that row).
-        const { data: entranceRecord, error: entranceReadError } = await admin
-          .from("app_records")
-          .select("payload,updated_at")
-          .eq("collection_name", "entrances")
-          .eq("record_id", entranceId)
-          .maybeSingle();
+        // writes them there, and a heartbeat never rewrites that row). The
+        // credential rows do not depend on it, so all three reads start
+        // together: the entrance read used to be one serial round trip in front
+        // of the policy, and so in front of the command reply.
+        const entranceLookup = Promise.resolve(
+          admin
+            .from("app_records")
+            .select("payload,updated_at")
+            .eq("collection_name", "entrances")
+            .eq("record_id", entranceId)
+            .maybeSingle(),
+        );
+
+        const [entranceResult, cardResult, fingerprintResult] = await Promise.all([
+          entranceLookup,
+          admin
+            .from("app_records")
+            .select("record_id,payload,updated_at")
+            .eq("collection_name", "rfidCards")
+            .eq("owner_uid", ownerUid),
+          admin
+            .from("app_records")
+            .select("record_id,payload,updated_at")
+            .eq("collection_name", "fingerprintRecords")
+            .eq("owner_uid", ownerUid),
+        ]);
+
+        const entranceRecord = entranceResult.data;
+        const entranceReadError = entranceResult.error;
 
         // The deletion markers are an enhancement, never a precondition for the
         // deny-list. Omitting the whole policy when this read failed was the live
@@ -1224,19 +1297,6 @@ Deno.serve(async (req: Request) => {
         const importableFingerprints = tombstonesUsable
           ? inventory.fingerprints.filter((slot) => !tombstones.fingerprints.has(slot))
           : [];
-
-        const [cardResult, fingerprintResult] = await Promise.all([
-          admin
-            .from("app_records")
-            .select("record_id,payload,updated_at")
-            .eq("collection_name", "rfidCards")
-            .eq("owner_uid", ownerUid),
-          admin
-            .from("app_records")
-            .select("record_id,payload,updated_at")
-            .eq("collection_name", "fingerprintRecords")
-            .eq("owner_uid", ownerUid),
-        ]);
 
         if (cardResult.error || fingerprintResult.error) {
           // Never send an empty policy after a read failure: the controller would
@@ -1826,18 +1886,22 @@ Deno.serve(async (req: Request) => {
         // while the controller was offline finishes by itself instead of leaving
         // a ghost that needs a manual reconcile. Skipped when the markers could
         // not be read, so a degraded beat never deletes a live credential.
-        try {
-          if (tombstonesUsable) await queueTombstonedHardwareCleanup(admin, {
-            deviceId: String(deviceId),
-            ownerUid,
-            entranceId,
-            nowIso,
-            tombstones,
-            inventory: readInventory(body.inventory),
-            capabilities: (updatedDevice.capabilities ?? {}) as Record<string, unknown>,
-          });
-        } catch (cleanupError) {
-          console.error('Automatic credential cleanup failed:', cleanupError);
+        if (tombstonesUsable) {
+          // Best-effort housekeeping for a later beat: it only queues delete
+          // commands, so the response must not wait for its read and insert.
+          runAfterReply(
+            queueTombstonedHardwareCleanup(admin, {
+              deviceId: String(deviceId),
+              ownerUid,
+              entranceId,
+              nowIso,
+              tombstones,
+              inventory: readInventory(body.inventory),
+              capabilities: (updatedDevice.capabilities ?? {}) as Record<string, unknown>,
+            }).catch((cleanupError) =>
+              console.error('Automatic credential cleanup failed:', cleanupError)
+            ),
+          );
         }
 
         credentialPolicyOk = true;
@@ -2091,7 +2155,7 @@ Deno.serve(async (req: Request) => {
             }
           } else if (!isCredentialCommand) {
             updatedCommand.relayMs = Number.isFinite(relayMs)
-              ? Math.min(Math.max(relayMs, 0), 10000)
+              ? Math.min(Math.max(relayMs, 0), 20000)
               : 0;
           }
 
@@ -2130,6 +2194,14 @@ Deno.serve(async (req: Request) => {
       }
     }
 
+    const deviceUpdateError = await deviceUpdate;
+    if (deviceUpdateError) {
+      // Status/telemetry is informative only: a write failure (a transient
+      // outage, a locked row) must not keep the controller from polling for the
+      // command it is waiting on.
+      console.error("Controller heartbeat update failed:", deviceUpdateError);
+    }
+
     return reply({
       success: true,
       deviceId,
@@ -2157,16 +2229,23 @@ Deno.serve(async (req: Request) => {
         // controller receives with a command: a non-integer stored value used to
         // fall back to 3000 here while the command carried the rounded value.
         return Number.isFinite(configured)
-          ? Math.min(Math.max(Math.round(configured), 500), 10_000)
+          ? Math.min(Math.max(Math.round(configured), 500), 20_000)
           : 3000;
       })(),
-      maxUnlockDurationMs: 10_000,
+      maxUnlockDurationMs: 20_000,
+      // Party Mode: while true the firmware holds the relay released and skips
+      // its auto-relock countdown. It rides on every beat, so turning it off in
+      // the website re-locks the door within one heartbeat.
+      partyMode: updatedDevice.partyMode === true,
       acknowledgementAccepted,
       // Version marker plus the number of access rows committed by this beat.
       // A manual probe can confirm which edge build answered and whether an
       // exit press was actually written.
       exitIngestion: "v2",
       accessEventsStored: storedEventCount,
+      // True only while this controller runs the named enrollment and that
+      // command was cancelled (or replaced) on the website.
+      enrollmentCancel: enrollmentCancelled,
       command: commandForDevice,
       ...(credentialPolicyOk
         ? {

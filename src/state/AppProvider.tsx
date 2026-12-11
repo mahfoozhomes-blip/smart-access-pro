@@ -33,6 +33,8 @@ import {
   isUnrecognizedCard,
 } from '../lib/credentials';
 import { normalizeUid } from '../lib/format';
+import { createId } from '../lib/events';
+import { authorizeUnlock } from '../lib/permissions';
 import {
   hasTenantAccessEnded,
   TENANT_ACCESS_DENIAL_MESSAGES,
@@ -145,10 +147,13 @@ interface DataValue extends DataState {
   deleteInvitations: (invitationIds: string[]) => Promise<number>;
   /** `onQueued` fires as soon as the server has queued the command. */
   requestUnlock: (deviceId: string, onQueued?: () => void) => Promise<UnlockOutcome>;
+  /** Turns Party Mode on or off for a controller and writes an audit entry. */
+  setPartyMode: (deviceId: string, enabled: boolean) => Promise<void>;
   startEnrollment: (
     deviceId: string,
     kind: 'fingerprint' | 'rfid',
     label: string,
+    onCommandId?: (commandId: string) => void,
   ) => Promise<EnrollmentOutcome>;
   resetDemoData: () => Promise<void>;
 }
@@ -791,6 +796,75 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [refresh, requireRepo],
   );
 
+  // Party Mode is a device flag the controller reads on its next heartbeat. The
+  // state is written first so the switch reacts at once, and an admin event is
+  // added to the same access log every other action uses.
+  const setPartyMode = useCallback(
+    async (deviceId: string, enabled: boolean): Promise<void> => {
+      const activeRepo = requireRepo();
+      const user = currentUser;
+      if (!user) throw new Error('Sign in required.');
+      const device = data.devices.find((item) => item.deviceId === deviceId);
+      if (!device) throw new Error('Unknown controller.');
+      const gate = authorizeUnlock(user, device);
+      if (!gate.allowed) throw new Error(gate.message ?? 'Party Mode is not permitted.');
+
+      const previous = device.partyMode === true;
+      const changedAt = new Date().toISOString();
+      setData((prev) => ({
+        ...prev,
+        devices: prev.devices.map((item) =>
+          item.deviceId === deviceId
+            ? { ...item, partyMode: enabled, partyModeUpdatedAt: changedAt }
+            : item,
+        ),
+      }));
+
+      try {
+        await activeRepo.update('devices', deviceId, {
+          partyMode: enabled,
+          partyModeUpdatedAt: changedAt,
+        });
+
+        const entrance = data.entrances.find((item) => item.entranceId === device.entranceId);
+        const event: AccessEvent = {
+          eventId: createId('evt'),
+          deviceId,
+          entranceId: device.entranceId,
+          entranceName: entrance?.name ?? 'Entrance',
+          userId: user.uid,
+          userName: user.displayName,
+          actorRole: user.role,
+          credentialType: 'admin',
+          credentialReference: `party-mode-${enabled ? 'on' : 'off'}`,
+          eventType: 'admin',
+          result: 'info',
+          timestamp: changedAt,
+          source: 'admin',
+          controllerId: deviceId,
+          note: enabled
+            ? 'Party Mode turned ON — the relay holds the door unlocked and the auto-relock timer is suspended.'
+            : 'Party Mode turned OFF — the relay re-locked and the normal auto-relock timer is active again.',
+          isDemo: device.isDemo,
+        };
+        await activeRepo.set('accessEvents', event.eventId, event);
+        setData((prev) => ({ ...prev, accessEvents: [event, ...prev.accessEvents] }));
+      } catch (err) {
+        // A failed write must not leave the switch showing a state the controller
+        // never received.
+        setData((prev) => ({
+          ...prev,
+          devices: prev.devices.map((item) =>
+            item.deviceId === deviceId ? { ...item, partyMode: previous } : item,
+          ),
+        }));
+        void refreshDevices();
+        throw err;
+      }
+    },
+    [currentUser, data.devices, data.entrances, refreshDevices, requireRepo],
+  );
+
   const saveCamera = useCallback(
     async (camera: CameraConfig) => {
       await requireRepo().set('cameras', camera.cameraId, camera);
@@ -1004,11 +1078,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // if the controller or database rejects the deletion.
       removeLocalCards([card.cardId]);
       const restore = () => upsertLocalCard(card);
-      if (activeRepo.mode !== 'demo') {
-        if (!device) {
-          restore();
-          return { ok: false, message: 'No RFID controller is configured for this entrance.', simulated: false };
-        }
+      // The website delete never waits on the hardware. The command is stored
+      // durably, and the deletion marker written below makes the heartbeat queue
+      // it again until the card is really gone from NVS.
+      let hardwareMessage = 'Card deleted from the website.';
+      if (activeRepo.mode !== 'demo' && device) {
         const outcome = await performCredentialDelete({
           repo: activeRepo,
           device,
@@ -1016,10 +1090,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           target: 'single',
           uid: card.uid,
         });
-        if (!outcome.ok) {
-          restore();
-          return outcome;
-        }
+        if (outcome.message) hardwareMessage = outcome.message;
       }
       try {
         // The repository removes every stored row for this UID, including stale
@@ -1033,7 +1104,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // if the controller's inventory report is stale, so the deleted card can
       // never reappear after a page refresh.
       await tombstoneCards([card.uid], [card.entranceId, device?.entranceId ?? '']);
-      return { ok: true, message: 'Card deleted from the controller and the website.', simulated: activeRepo.mode === 'demo' };
+      return { ok: true, message: hardwareMessage, simulated: activeRepo.mode === 'demo' };
     },
     [findCredentialDevice, removeLocalCards, requireRepo, tombstoneCards, upsertLocalCard],
   );
@@ -1047,17 +1118,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
             data.rfidCards.some((card) => card.entranceId === item.entranceId),
         ) ?? findCredentialDevice('', 'rfidEnrollment');
 
-    if (activeRepo.mode !== 'demo') {
-      if (!device) {
-        return { ok: false, message: 'No RFID controller is configured.', simulated: false };
-      }
-      const outcome = await performCredentialDelete({
+    if (activeRepo.mode !== 'demo' && device) {
+      // Queued, not waited on: every cleared UID is tombstoned below, so the
+      // heartbeat finishes the wipe on the controller even if it is offline now.
+      await performCredentialDelete({
         repo: activeRepo,
         device,
         kind: 'rfid',
         target: 'all',
       });
-      if (!outcome.ok) return outcome;
     }
 
     // Clear every stored row, including duplicates that dedupe hid from the
@@ -1105,22 +1174,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // gone immediately while the queue talks to the controller in order.
       removeLocalFingerprints([record.recordId]);
       const restore = () => upsertLocalFingerprint(record);
+      // Same as a card: the page delete succeeds at once, and the marker keeps
+      // the heartbeat deleting the template from the sensor until it is gone.
+      let hardwareMessage = 'Fingerprint deleted from the website.';
       if (activeRepo.mode !== 'demo') {
         const device = findCredentialDevice(record.entranceId, 'fingerprintEnrollment');
-        if (!device) {
-          restore();
-          return { ok: false, message: 'No fingerprint controller is configured for this entrance.', simulated: false };
-        }
-        const outcome = await performCredentialDelete({
-          repo: activeRepo,
-          device,
-          kind: 'fingerprint',
-          target: 'single',
-          sensorTemplateId: record.sensorTemplateId,
-        });
-        if (!outcome.ok) {
-          restore();
-          return outcome;
+        if (device) {
+          const outcome = await performCredentialDelete({
+            repo: activeRepo,
+            device,
+            kind: 'fingerprint',
+            target: 'single',
+            sensorTemplateId: Number(record.sensorTemplateId),
+          });
+          if (outcome.message) hardwareMessage = outcome.message;
         }
       }
       try {
@@ -1134,7 +1201,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // Permanent tombstone: the heartbeat must not re-import a slot the
       // administrator deleted, even if the sensor still reports it.
       await tombstoneFingerprints([Number(record.sensorTemplateId)], [record.entranceId]);
-      return { ok: true, message: 'Fingerprint deleted from the sensor and the website.', simulated: activeRepo.mode === 'demo' };
+      return { ok: true, message: hardwareMessage, simulated: activeRepo.mode === 'demo' };
     },
     [findCredentialDevice, removeLocalFingerprints, requireRepo, tombstoneFingerprints, upsertLocalFingerprint],
   );
@@ -1148,17 +1215,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
             data.fingerprintRecords.some((record) => record.entranceId === item.entranceId),
         ) ?? findCredentialDevice('', 'fingerprintEnrollment');
 
-    if (activeRepo.mode !== 'demo') {
-      if (!device) {
-        return { ok: false, message: 'No fingerprint controller is configured.', simulated: false };
-      }
-      const outcome = await performCredentialDelete({
+    if (activeRepo.mode !== 'demo' && device) {
+      // Queued, not waited on: every cleared slot is tombstoned below, so the
+      // heartbeat finishes the wipe on the sensor even if it is offline now.
+      await performCredentialDelete({
         repo: activeRepo,
         device,
         kind: 'fingerprint',
         target: 'all',
       });
-      if (!outcome.ok) return outcome;
     }
 
     await activeRepo.clearCollection('fingerprintRecords');
@@ -1652,7 +1717,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (activeRepo.mode !== 'demo') {
         for (const card of tenantCards) {
           const device = findCredentialDevice(card.entranceId, 'rfidEnrollment');
-          if (!device || device.status !== 'online') continue;
+          if (!device) continue;
           await performCredentialDelete({
             repo: activeRepo,
             device,
@@ -1664,7 +1729,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         for (const record of tenantFingerprints) {
           const device = findCredentialDevice(record.entranceId, 'fingerprintEnrollment');
-          if (!device || device.status !== 'online') continue;
+          if (!device) continue;
           await performCredentialDelete({
             repo: activeRepo,
             device,
@@ -1829,7 +1894,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (activeRepo.mode !== 'demo') {
           for (const card of cards) {
             const device = findCredentialDevice(card.entranceId, 'rfidEnrollment');
-            if (!device || device.status !== 'online') continue;
+            if (!device) continue;
             await performCredentialDelete({
               repo: activeRepo,
               device,
@@ -1841,7 +1906,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
           for (const record of fingerprints) {
             const device = findCredentialDevice(record.entranceId, 'fingerprintEnrollment');
-            if (!device || device.status !== 'online') continue;
+            if (!device) continue;
             await performCredentialDelete({
               repo: activeRepo,
               device,
@@ -2507,14 +2572,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const startEnrollment = useCallback(
-    async (deviceId: string, kind: 'fingerprint' | 'rfid', label: string): Promise<EnrollmentOutcome> => {
+    async (
+      deviceId: string,
+      kind: 'fingerprint' | 'rfid',
+      label: string,
+      onCommandId?: (commandId: string) => void,
+    ): Promise<EnrollmentOutcome> => {
       const activeRepo = requireRepo();
       const freshDevice = await activeRepo.get('devices', deviceId).catch(() => null);
       const device = freshDevice ?? data.devices.find((d) => d.deviceId === deviceId);
       if (!device) return { ok: false, message: 'Unknown controller.', simulated: false };
       // The caller saves the new record locally right after this resolves, so a
       // full reload here would only race the controller inventory import.
-      return performEnrollment({ repo: activeRepo, device, kind, label });
+      return performEnrollment({ repo: activeRepo, device, kind, label, onCommandId });
     },
     [data.devices, requireRepo],
   );
@@ -2600,6 +2670,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       deleteInvitation,
       deleteInvitations,
       requestUnlock,
+      setPartyMode,
       startEnrollment,
       resetDemoData,
     }),
@@ -2639,6 +2710,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       deleteInvitation,
       deleteInvitations,
       requestUnlock,
+      setPartyMode,
       startEnrollment,
       resetDemoData,
     ],

@@ -1,0 +1,2272 @@
+#include <esp_interface.h>
+#include <esp_random.h>
+// SMART GLASS DOOR LOCK - ESP32-S3 + SINRIC PRO + SUPABASE HEARTBEAT
+// Local RFID / R307S fingerprint / OLED / joystick / buzzer / RGB / relay logic preserved.
+// Supabase heartbeat + command receiver, including cloud-initiated RFID / fingerprint enrollment.
+//
+// BEFORE UPLOADING:
+// 1) Fill wifiPassword, DEVICE_TOKEN, and SUPABASE_PUBLISHABLE_KEY privately.
+// 2) Sinric settings are optional; fill them later to re-enable Sinric Pro.
+// Do not paste these credentials into chat or publish this sketch publicly.
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <time.h>
+#include <string.h>
+#include <stdlib.h>
+#include <SinricPro.h>
+#include <SinricProSwitch.h>
+
+// =====================================================
+// PRIVATE CREDENTIALS - FILL THESE VALUES ON YOUR PC
+// =====================================================
+const char wifiSSID[] = "Flow";
+const char wifiPassword[] = "1111111111";
+
+#define SINRIC_APP_KEY "b833b411-ac86-4423-9ea8-090fb69421b8"
+#define SINRIC_APP_SECRET "80f39d11-147c-4dcb-ae3d-28a18c454418-35670eae-b553-442f-9112-c0f9b93746d6"
+#define SINRIC_SWITCH_ID "6b03ed79814fdde8897171d6"
+
+// Supabase controller identity (must match the dashboard record exactly).
+#define DEVICE_ID "esp32-ff4fb2b9"
+#define DEVICE_TOKEN "ce3f4b1d8951a865d43968ea47a0902d5442bd932fd88bb45c159d80b982eed4"
+#define SUPABASE_PUBLISHABLE_KEY "sb_publishable_N2s_bMljio9MCDPs3I_X6w_pn3KkkHx"
+#define SUPABASE_HEARTBEAT_URL "https://bdzkiufnstmtqpbiahiv.supabase.co/functions/v1/device-heartbeat"
+#define FIRMWARE_VERSION "0.6.1-unlock20s"
+
+// TRUE = acknowledge without energizing the relay (bench delivery test only).
+// FALSE = execute remote unlock and drive the relay for the requested duration.
+#define REMOTE_UNLOCK_TEST_MODE false
+// Largest release time the website can configure (500..20000 ms).
+#define MAX_REMOTE_UNLOCK_MS 20000UL
+
+#include <Wire.h>
+#include <SPI.h>
+#include <U8g2lib.h>
+#include <MFRC522.h>
+#include <Adafruit_Fingerprint.h>
+#include <Adafruit_NeoPixel.h>
+#include <Preferences.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+
+// =====================================================
+// EXISTING WIRING - UNCHANGED
+// =====================================================
+#define OLED_SDA 8
+#define OLED_SCL 9
+#define RFID_SS 10
+#define RFID_MOSI 11
+#define RFID_SCK 12
+#define RFID_MISO 13
+#define RFID_RST 14
+#define BUZZER 15
+#define FP_RX 16
+#define FP_TX 17
+#define JOY_X 4
+#define JOY_Y 5
+#define JOY_SW 6
+#define RGB_PIN 48
+#define RELAY_PIN 7
+// Request-to-exit (REX) switch: dry contact from GPIO 3 to GND.
+#define EXIT_SWITCH_PIN 3
+#define EXIT_DEBOUNCE_MS 50UL
+
+// Most common 5V one-channel relay modules are active LOW.
+// If your module is active HIGH, change this to false.
+#define RELAY_ACTIVE_LOW true
+
+#define MAX_CARDS 10
+// Fallback only. The website value arrives on every heartbeat and is kept in
+// configuredUnlockDurationMs, which every unlock source uses.
+#define UNLOCK_DURATION 3000UL
+#define LONG_PRESS_MS 1200UL
+#define MAX_FINGERPRINT_ID 127
+#define ENROLL_TIMEOUT_MS 90000UL
+#define ENROLL_KEEPALIVE_MS 2000UL
+#define FP_FIRST_TIMEOUT_MS 30000UL
+#define FP_REMOVE_TIMEOUT_MS 25000UL
+#define FP_SECOND_TIMEOUT_MS 30000UL
+
+#define EV_NONE 0
+#define EV_UP 1
+#define EV_DOWN 2
+#define EV_LEFT 3
+#define EV_RIGHT 4
+#define EV_PRESS 5
+#define EV_LONGPRESS 6
+
+// =====================================================
+// SUPABASE TLS ROOT CA
+// GTS Root R4. If the server certificate issuer changes,
+// update this CA using the current trusted certificate chain.
+// =====================================================
+static const char SUPABASE_ROOT_CA[] PROGMEM = R"EOF(
+-----BEGIN CERTIFICATE-----
+MIICCjCCAZGgAwIBAgIQbkepyIuUtui7OyrYorLBmTAKBggqhkjOPQQDAzBHMQsw
+CQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEU
+MBIGA1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAw
+MDAwWjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZp
+Y2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQA
+IgNiAATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzu
+hXyiQHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/l
+xKvRHYqjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1Ud
+DgQWBBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNnADBkAjBqUFJ0
+CMRw3J5QdCHojXohw0+WbhXRIjVhLfoIN+4Zba3bssx9BzT1YBkstTTZbyACMANx
+sbqjYAuG7ZoIapVon+Kz4ZNkfF6Tpt95LY2F45TPI11xzPKwTdb+mciUqXWi4w==
+-----END CERTIFICATE-----
+)EOF";
+
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE, OLED_SCL, OLED_SDA);
+MFRC522 rfid(RFID_SS, RFID_RST);
+HardwareSerial fingerSerial(1);
+Adafruit_Fingerprint finger(&fingerSerial);
+Adafruit_NeoPixel rgb(1, RGB_PIN, NEO_GRB + NEO_KHZ800);
+Preferences prefs;
+bool prefsReady = false;
+
+WiFiClientSecure supabaseTlsClient;
+
+// Heartbeat I/O runs on core 0. The main loop only builds the request and
+// applies the response, so HTTPS never freezes the joystick, OLED or relay.
+SemaphoreHandle_t heartbeatMutex = nullptr;
+TaskHandle_t heartbeatTaskHandle = nullptr;
+volatile bool heartbeatInFlight = false;
+bool heartbeatResponseReady = false;
+String heartbeatRequestPayload;
+String heartbeatResponseBody;
+int heartbeatResponseCode = 0;
+
+// =====================================================
+// APPLICATION STATE
+// =====================================================
+enum Page { HOME, MENU, LOGIN, ADMIN, ADD_RFID, REMOVE_FP, REMOVE_RFID, STATUS_PAGE, RELAY_CONTROL };
+Page page = HOME;
+
+const String ADMIN_PIN = "2580";
+String pinCode = "0000";
+int pinPosition = 0;
+int menuPosition = 0;
+int adminPosition = 0;
+int removeFpPosition = 0;
+int removeCardPosition = 0;
+int fingerprintIDs[MAX_FINGERPRINT_ID];
+int fingerprintIDCount = 0;
+
+bool fpReady = false;
+bool fpProcessed = false;
+bool doorUnlocked = false;
+bool relayOn = false;
+bool remoteRelayOverride = false;
+bool buttonHeld = false;
+bool longPressSent = false;
+bool taskCancelled = false;
+unsigned long buttonStart = 0;
+unsigned long lastMove = 0;
+unsigned long unlockStarted = 0;
+unsigned long lastWiFiAttempt = 0;
+const unsigned long WIFI_RECONNECT_INTERVAL = 10000UL;
+bool sinricStarted = false;
+
+// Heartbeat I/O is handled off-loop; this controls how often it is scheduled.
+// The Supabase heartbeat is also the remote-command channel, so this interval is
+// the floor on tap-to-relay latency. The backend advertises 250 ms
+// (commandPollIntervalMs) and runs its command query in parallel with the rest
+// of the beat. An in-flight guard below keeps only one request at a time, so a
+// slow TLS handshake simply delays the next poll instead of overlapping.
+const unsigned long HEARTBEAT_INTERVAL = 250UL;
+const unsigned long ACK_RETRY_INTERVAL = 250UL;
+unsigned long lastSupabaseHeartbeat = 0;
+unsigned long lastHeartbeatAttempt = 0;
+bool heartbeatNow = false;
+bool wasWiFiConnected = false;
+bool ntpStarted = false;
+
+// Standby shows a tiny Wi-Fi marker in its top corner. The last drawn state is
+// kept so the screen is redrawn only when the connection state changes.
+bool standbyWifiShown = false;
+
+// Website Party Mode. While true the relay is held released and the auto-relock
+// countdown is suspended. The flag arrives on every heartbeat.
+bool partyMode = false;
+
+// Pending device acknowledgement. Kept in RAM; if power is lost before ACK,
+// the server-side command expires safely and is never replayed to the relay.
+enum RemoteEnrollPhase { RE_IDLE, RE_RFID, RE_FP_FIRST, RE_FP_REMOVE, RE_FP_SECOND };
+
+struct PendingRemoteAck {
+  bool active = false;
+  String commandId;
+  String deliveryNonce;
+  String commandType;
+  bool success = false;
+  String errorCode;
+  String uid;
+  int sensorTemplateId = 0;
+  uint32_t relayMs = 0;
+  uint64_t expiresAtMs = 0;
+};
+PendingRemoteAck pendingRemoteAck;
+
+struct RemoteEnrollJob {
+  String commandId;
+  String deliveryNonce;
+  String commandType;
+  String label;
+  uint64_t expiresAtMs = 0;
+  unsigned long startedAt = 0;
+  unsigned long phaseAt = 0;
+  unsigned long lastKeepaliveAt = 0;
+  unsigned long lastSensorPoll = 0;
+  int templateId = 0;
+};
+RemoteEnrollPhase remoteEnrollPhase = RE_IDLE;
+RemoteEnrollJob remoteEnroll;
+unsigned long remoteEnrollCooldownUntil = 0;
+bool remoteEnrollActive() { return remoteEnrollPhase != RE_IDLE; }
+
+// Credential policy mirrors the website. Locally stored credentials remain
+// usable offline unless the website has disabled that exact UID/template ID.
+String deniedCards = "";
+String deniedFingerprints = "";
+// False until a credential policy has been received (or restored from NVS).
+// Fingerprint access fails closed while false, so a missing or old server
+// policy can never leave every template implicitly permitted.
+bool accessPolicyApplied = false;
+bool fpInventoryComplete = false;
+int fpInventoryNextId = 1;
+unsigned long fpInventoryLastAt = 0;
+
+// Confirmation screens (enrollment/delete) auto-return to Home so the OLED and
+// RGB LED never stay stuck after a website action.
+unsigned long homeRestoreAt = 0;
+
+// Local access decisions are batched into the next heartbeat. Edge writes them
+// into accessEvents, which is what the website's Access Logs page reads.
+struct LocalAccessEvent {
+  String eventId;
+  String credentialType;
+  String reference;
+  String occurredAt;
+  bool granted = false;
+};
+const int MAX_LOCAL_ACCESS_EVENTS = 8;
+LocalAccessEvent localAccessEvents[MAX_LOCAL_ACCESS_EVENTS];
+int localAccessEventCount = 0;
+int accessEventsInFlight = 0;
+uint32_t localAccessEventSeq = 0;
+
+String isoUtcNow() {
+  time_t now = time(nullptr);
+  if (now < 1700000000) return "";
+  struct tm tmUtc;
+  gmtime_r(&now, &tmUtc);
+  char buffer[24];
+  strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &tmUtc);
+  return String(buffer);
+}
+
+void queueLocalAccessEvent(const String &credentialType, const String &reference, bool allowed) {
+  if (localAccessEventCount >= MAX_LOCAL_ACCESS_EVENTS) {
+    for (int i = 1; i < localAccessEventCount; i++) localAccessEvents[i - 1] = localAccessEvents[i];
+    localAccessEventCount--;
+  }
+  LocalAccessEvent &event = localAccessEvents[localAccessEventCount++];
+  event.eventId = "evt_" + String(DEVICE_ID) + "_" + String(millis()) + "_" +
+                  String(esp_random(), HEX);
+  event.credentialType = credentialType;
+  event.reference = reference;
+  event.granted = allowed;
+  event.occurredAt = isoUtcNow();
+  localAccessEventSeq++;
+  heartbeatNow = true;
+}
+
+String accessEventsJson() {
+  String out = "[";
+  for (int i = 0; i < localAccessEventCount; i++) {
+    if (i > 0) out += ",";
+    LocalAccessEvent &event = localAccessEvents[i];
+    out += "{\"eventId\":\"" + event.eventId +
+           "\",\"credentialType\":\"" + event.credentialType +
+           "\",\"credentialReference\":\"" + event.reference +
+           "\",\"result\":\"" + String(event.granted ? "granted" : "denied") +
+           "\",\"timestamp\":\"" + event.occurredAt + "\"}";
+  }
+  out += "]";
+  return out;
+}
+
+// Defined later in the sketch; prototypes are required because the heartbeat
+// handler above uses them.
+void startRemoteEnrollment(const String &commandId, const String &nonce,
+                           const String &commandType, const String &label,
+                           uint64_t expiresAtMs);
+void serviceRemoteEnrollment();
+void failRemoteEnrollment(const String &errorCode);
+void cancelRemoteEnrollment();
+void applyAccessPolicy(const String &responseBody);
+String executeCredentialDelete(const String &commandType, const String &uid, int templateId);
+String cardsInventory();
+String fingerprintsInventory();
+void addFingerprintInventory(int id);
+void removeFingerprintInventory(int id);
+String compactUid(const String &uid);
+bool cardDenied(const String &uid);
+void clearCardTombstone(const String &uid);
+
+// One shared release time for remote, RFID, fingerprint, exit and relay-page
+// unlocks. Updated from the heartbeat's unlockDurationMs and stored in NVS.
+unsigned long configuredUnlockDurationMs = UNLOCK_DURATION;
+unsigned long activeUnlockDurationMs = UNLOCK_DURATION;
+// Last whole second drawn by the unlocked countdown, so the screen is only
+// redrawn when the number changes.
+int lastUnlockSecondsShown = -1;
+// The Access Granted banner holds the screen for this long before the countdown.
+const unsigned long GRANT_BANNER_MS = 1000;
+bool grantBannerActive = false;
+unsigned long grantBannerStartedAt = 0;
+// Milliseconds of the release already spent on the banner. The countdown uses it
+// so the number starts at the full duration and still ends when the relay locks.
+unsigned long countdownOffsetMs = 0;
+
+// ---------------- RGB ----------------
+void rgbColor(uint8_t r, uint8_t g, uint8_t b) { rgb.setPixelColor(0, rgb.Color(r, g, b)); rgb.show(); }
+void rgbRed() { rgbColor(255, 0, 0); }
+void rgbGreen() { rgbColor(0, 255, 0); }
+void rgbBlue() { rgbColor(0, 0, 255); }
+void rgbOff() { rgbColor(0, 0, 0); }
+void rgbStartup() { rgbRed(); delay(250); rgbGreen(); delay(250); rgbBlue(); delay(250); rgbOff(); }
+
+// ---------------- Relay ----------------
+void showAccessWaiting();
+void showRelayControl();
+void draw4(const String &a, const String &b = "", const String &c = "", const String &d = "");
+void granted(const String &name = "");
+void reportSinricState(bool state);
+void drawStandbyScreen();
+void drawPartyScreen();
+void applyPartyMode(bool on);
+void drawUnlockedScreen(uint32_t remainingMs);
+void drawDeniedScreen(bool inverted = false);
+void drawGrantedScreen(const String &name);
+void drawEnrollScreen(const char *title, const char *detail = nullptr, bool largeTitle = false, bool largeDetail = false);
+String cardDisplayName(const String &uid);
+String fingerDisplayName(int id);
+void drawLockIcon(int x, int y, bool open);
+void showGrantedScreen(const String &name);
+
+// ON energizes the relay using the existing active-LOW wiring.
+void setRelay(bool on) {
+  relayOn = on;
+  digitalWrite(RELAY_PIN, RELAY_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW));
+  Serial.println(on ? "RELAY: ON" : "RELAY: OFF");
+}
+
+// Sinric Switch ON = request a short local unlock pulse; OFF = lock immediately.
+bool onSinricPowerState(const String &deviceId, bool &state) {
+  Serial.printf("SINRIC: %s requested %s\n", deviceId.c_str(), state ? "UNLOCK" : "LOCK");
+  if (state) {
+    granted();
+    state = true;
+  } else {
+    remoteRelayOverride = false;
+    doorUnlocked = false;
+    setRelay(false);
+    if (page == HOME) showAccessWaiting();
+    else if (page == RELAY_CONTROL) showRelayControl();
+    reportSinricState(false);
+    state = false;
+  }
+  return true;
+}
+
+void reportSinricState(bool state) {
+  if (!sinricStarted || WiFi.status() != WL_CONNECTED) return;
+  SinricProSwitch &doorSwitch = SinricPro[SINRIC_SWITCH_ID];
+  doorSwitch.sendPowerStateEvent(state);
+}
+
+bool sinricCredentialsConfigured() {
+  return String(SINRIC_APP_KEY) != "YOUR_SINRIC_APP_KEY" &&
+         String(SINRIC_APP_SECRET) != "YOUR_SINRIC_APP_SECRET" &&
+         String(SINRIC_SWITCH_ID) != "YOUR_SINRIC_SWITCH_ID";
+}
+
+void setupSinricPro() {
+  SinricProSwitch &doorSwitch = SinricPro[SINRIC_SWITCH_ID];
+  doorSwitch.onPowerState(onSinricPowerState);
+  SinricPro.onConnected([]() { Serial.println("SINRIC: CONNECTED"); });
+  SinricPro.onDisconnected([]() { Serial.println("SINRIC: DISCONNECTED"); });
+  SinricPro.begin(SINRIC_APP_KEY, SINRIC_APP_SECRET);
+  sinricStarted = true;
+}
+
+// ---------------- Supabase heartbeat ----------------
+bool heartbeatCredentialsConfigured() {
+  return strlen(DEVICE_TOKEN) >= 32 &&
+         String(DEVICE_TOKEN) != "PASTE_PRIVATE_DEVICE_TOKEN_HERE" &&
+         strlen(SUPABASE_PUBLISHABLE_KEY) > 20 &&
+         String(SUPABASE_PUBLISHABLE_KEY) != "PASTE_SUPABASE_PUBLISHABLE_KEY_HERE";
+}
+
+bool supabaseClockReady() {
+  if (!ntpStarted) {
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+    ntpStarted = true;
+  }
+  // TLS certificate validation requires a real clock for certificate dates.
+  return time(nullptr) > 1760000000;
+}
+
+// Minimal JSON field reader for the fixed, flat command object returned by
+// device-heartbeat. All command identifiers and nonces are ASCII tokens.
+String jsonStringField(const String &json, const char *field) {
+  String marker = String("\"") + field + "\"";
+  int keyAt = json.indexOf(marker);
+  if (keyAt < 0) return "";
+  int colonAt = json.indexOf(':', keyAt + marker.length());
+  if (colonAt < 0) return "";
+  int quoteAt = json.indexOf('"', colonAt + 1);
+  if (quoteAt < 0) return "";
+  int endAt = json.indexOf('"', quoteAt + 1);
+  if (endAt < 0) return "";
+  return json.substring(quoteAt + 1, endAt);
+}
+
+uint64_t jsonUint64Field(const String &json, const char *field) {
+  String marker = String("\"") + field + "\"";
+  int keyAt = json.indexOf(marker);
+  if (keyAt < 0) return 0;
+  int colonAt = json.indexOf(':', keyAt + marker.length());
+  if (colonAt < 0) return 0;
+  int startAt = colonAt + 1;
+  while (startAt < (int)json.length() && (json[startAt] == ' ' || json[startAt] == '\t')) startAt++;
+  int endAt = startAt;
+  while (endAt < (int)json.length() && json[endAt] >= '0' && json[endAt] <= '9') endAt++;
+  if (endAt == startAt) return 0;
+  return strtoull(json.substring(startAt, endAt).c_str(), nullptr, 10);
+}
+
+String jsonObjectField(const String &json, const char *field) {
+  String marker = String("\"") + field + "\"";
+  int keyAt = json.indexOf(marker);
+  if (keyAt < 0) return "";
+  int colonAt = json.indexOf(':', keyAt + marker.length());
+  if (colonAt < 0) return "";
+  int startAt = json.indexOf('{', colonAt + 1);
+  int nullAt = json.indexOf("null", colonAt + 1);
+  if (startAt < 0 || (nullAt >= 0 && nullAt < startAt)) return "";
+  int depth = 0;
+  for (int i = startAt; i < (int)json.length(); i++) {
+    if (json[i] == '{') depth++;
+    else if (json[i] == '}') {
+      depth--;
+      if (depth == 0) return json.substring(startAt, i + 1);
+    }
+  }
+  return "";
+}
+
+void clearPendingRemoteAck() {
+  pendingRemoteAck.active = false;
+  pendingRemoteAck.commandId = "";
+  pendingRemoteAck.deliveryNonce = "";
+  pendingRemoteAck.commandType = "";
+  pendingRemoteAck.errorCode = "";
+  pendingRemoteAck.uid = "";
+  pendingRemoteAck.sensorTemplateId = 0;
+  pendingRemoteAck.success = false;
+  pendingRemoteAck.relayMs = 0;
+  pendingRemoteAck.expiresAtMs = 0;
+}
+
+void queueRemoteAck(const String &commandId, const String &nonce,
+                    bool success, const String &errorCode,
+                    uint32_t relayMs, uint64_t expiresAtMs,
+                    const String &commandType = "remote-unlock",
+                    const String &uid = "", int sensorTemplateId = 0) {
+  pendingRemoteAck.active = true;
+  pendingRemoteAck.commandId = commandId;
+  pendingRemoteAck.deliveryNonce = nonce;
+  pendingRemoteAck.commandType = commandType;
+  pendingRemoteAck.success = success;
+  pendingRemoteAck.errorCode = errorCode;
+  pendingRemoteAck.uid = uid;
+  pendingRemoteAck.sensorTemplateId = sensorTemplateId;
+  pendingRemoteAck.relayMs = relayMs;
+  pendingRemoteAck.expiresAtMs = expiresAtMs;
+  // Send the first ACK attempt on the next loop, not after the retry interval.
+  // This matters when a short-lived unlock command was delivered near its TTL.
+  heartbeatNow = true;
+}
+
+// Persist a rolling cache of the last 16 remote command IDs in NVS.
+// All remote commands fail closed if NVS is unavailable or a cache write fails.
+bool wasRemoteCommandProcessed(const String &commandId) {
+  if (!prefsReady) return true;
+  for (uint8_t i = 0; i < 16; i++) {
+    String key = "rCmd" + String(i);
+    if (prefs.getString(key.c_str(), "") == commandId) return true;
+  }
+  return false;
+}
+
+bool rememberRemoteCommand(const String &commandId) {
+  if (!prefsReady || commandId.length() == 0) return false;
+  uint32_t index = prefs.getUInt("rCmdIdx", 0) % 16;
+  String key = "rCmd" + String(index);
+  size_t commandBytes = prefs.putString(key.c_str(), commandId);
+  if (commandBytes == 0) return false;
+  size_t indexBytes = prefs.putUInt("rCmdIdx", (index + 1) % 16);
+  return indexBytes > 0;
+}
+void executeRemoteUnlock(uint32_t durationMs, const String &name = "") {
+  if (durationMs < 1 || durationMs > MAX_REMOTE_UNLOCK_MS) return;
+  activeUnlockDurationMs = durationMs;
+  remoteRelayOverride = false;
+  doorUnlocked = true;
+  unlockStarted = millis();
+  setRelay(true);
+  rgbGreen();
+  countdownOffsetMs = 0;
+  grantBannerActive = false;
+  if (page == HOME) {
+    // A name only exists if the backend sends one with the command.
+    if (name.length() > 0 && durationMs > GRANT_BANNER_MS + 500) showGrantedScreen(name);
+    else drawUnlockedScreen(durationMs);
+  }
+  else draw4("REMOTE ACCESS", "DOOR: UNLOCKED", "Timed release", "Auto lock active");
+  Serial.printf("REMOTE UNLOCK: relay ON for %lu ms\n", (unsigned long)durationMs);
+  successBeep();
+  reportSinricState(true);
+}
+
+// Applies the command side of a heartbeat response: release time, Party Mode,
+// cancellations, acknowledgements and the command itself. The credential policy
+// is applied by processHeartbeatResponse() so the caller controls its order
+// relative to a remote unlock.
+void applyHeartbeatCommandResponse(const String &responseBody) {
+  // The backend echoes the website's release time on every beat. Store it so a
+  // card, fingerprint or exit unlock uses exactly the same duration as a remote
+  // unlock, without waiting for a restart.
+  uint64_t advertisedDuration = jsonUint64Field(responseBody, "unlockDurationMs");
+  if (advertisedDuration >= 500 && advertisedDuration <= MAX_REMOTE_UNLOCK_MS) {
+    unsigned long nextDuration = (unsigned long)advertisedDuration;
+    if (nextDuration != configuredUnlockDurationMs) {
+      configuredUnlockDurationMs = nextDuration;
+      if (prefsReady) prefs.putUInt("unlockMs", nextDuration);
+      Serial.printf("CONFIG: unlock duration set to %lu ms\n", nextDuration);
+    }
+  }
+
+  // Party Mode rides on every beat. Applying it here keeps the relay, the RGB
+  // ring and the OLED in the state the website shows, without a new command
+  // type or extra network round trip.
+  applyPartyMode(responseBody.indexOf("\"partyMode\":true") >= 0);
+
+  // The website can cancel an enrollment it started. The next keepalive beat
+  // then answers with this flag, and the controller leaves enrollment mode at
+  // once instead of waiting for the 90 second fallback timeout.
+  if (remoteEnrollActive() && responseBody.indexOf("\"enrollmentCancel\":true") >= 0) {
+    cancelRemoteEnrollment();
+    return;
+  }
+
+  if (pendingRemoteAck.active &&
+      responseBody.indexOf("\"acknowledgementAccepted\":true") >= 0) {
+    Serial.println("SUPABASE: Command acknowledgement accepted.");
+    clearPendingRemoteAck();
+  } else if (pendingRemoteAck.active && pendingRemoteAck.expiresAtMs > 0 &&
+             (uint64_t)time(nullptr) * 1000ULL >= pendingRemoteAck.expiresAtMs) {
+    Serial.println("SUPABASE: Command expired before acknowledgement was accepted.");
+    clearPendingRemoteAck();
+  }
+
+  // Never accept a second command while an acknowledgement or an enrollment is
+  // still in progress. The server delivers at most one command per heartbeat.
+  if (pendingRemoteAck.active) return;
+  if (remoteEnrollActive()) return;
+
+  String commandJson = jsonObjectField(responseBody, "command");
+  if (commandJson.length() == 0) return;
+
+  String commandId = jsonStringField(commandJson, "commandId");
+  String commandType = jsonStringField(commandJson, "commandType");
+  String commandDeviceId = jsonStringField(commandJson, "deviceId");
+  String nonce = jsonStringField(commandJson, "deliveryNonce");
+  String label = jsonStringField(commandJson, "label");
+  uint64_t expiresAtMs = jsonUint64Field(commandJson, "expiresAtMs");
+  uint64_t nowMs = (uint64_t)time(nullptr) * 1000ULL;
+  uint64_t durationValue = jsonUint64Field(commandJson, "unlockDurationMs");
+
+  bool isRemoteUnlock = (commandType == "remote-unlock");
+  bool isRfidEnroll = (commandType == "enroll-rfid");
+  bool isFingerprintEnroll = (commandType == "enroll-fingerprint");
+  bool isRfidDelete = (commandType == "delete-rfid");
+  bool isFingerprintDelete = (commandType == "delete-fingerprint");
+  bool isRfidClear = (commandType == "clear-rfid");
+  bool isFingerprintClear = (commandType == "clear-fingerprint");
+  bool isCredentialDelete = isRfidDelete || isFingerprintDelete ||
+                            isRfidClear || isFingerprintClear;
+
+  if (!isRemoteUnlock && !isRfidEnroll && !isFingerprintEnroll && !isCredentialDelete) {
+    Serial.println("REMOTE: ignored unsupported command type.");
+    return;
+  }
+
+  if (commandId.length() < 8 || commandId.length() > 80 ||
+      commandDeviceId != String(DEVICE_ID) ||
+      nonce.length() < 20 || nonce.length() > 80) {
+    Serial.println("REMOTE: rejected malformed command envelope.");
+    return;
+  }
+
+  if (expiresAtMs == 0 || nowMs == 0 || expiresAtMs <= nowMs) {
+    Serial.println("REMOTE: command expired; no action.");
+    queueRemoteAck(commandId, nonce, false, "command-expired", 0, expiresAtMs, commandType);
+    return;
+  }
+
+  if (doorUnlocked || relayOn) {
+    Serial.println("REMOTE: relay already active; command rejected.");
+    queueRemoteAck(commandId, nonce, false, "relay-already-active", 0, expiresAtMs, commandType);
+    return;
+  }
+
+  // Fail closed if persistent replay protection is not available.
+  if (!prefsReady) {
+    Serial.println("REMOTE: NVS unavailable; command rejected.");
+    queueRemoteAck(commandId, nonce, false, "replay-storage-unavailable", 0, expiresAtMs, commandType);
+    return;
+  }
+
+  // Reject commands already processed, including after a controller reboot.
+  if (wasRemoteCommandProcessed(commandId)) {
+    Serial.println("REMOTE: duplicate/replayed command rejected.");
+    queueRemoteAck(commandId, nonce, false, "duplicate-command", 0, expiresAtMs, commandType);
+    return;
+  }
+  if (!rememberRemoteCommand(commandId)) {
+    Serial.println("REMOTE: replay cache write failed; command rejected.");
+    queueRemoteAck(commandId, nonce, false, "replay-cache-write-failed", 0, expiresAtMs, commandType);
+    return;
+  }
+
+  if (isRemoteUnlock) {
+    // The website range is 500..20000 ms. A missing field falls back to the
+    // duration this controller already learned from the heartbeat, and a value
+    // outside the range is clamped, so a valid unlock is never refused only
+    // because of the release time.
+    uint32_t requestedDuration = durationValue == 0
+      ? (uint32_t)configuredUnlockDurationMs
+      : (uint32_t)durationValue;
+    if (requestedDuration < 500) requestedDuration = 500;
+    if (requestedDuration > MAX_REMOTE_UNLOCK_MS) requestedDuration = MAX_REMOTE_UNLOCK_MS;
+    if (durationValue < 1 || durationValue > MAX_REMOTE_UNLOCK_MS) {
+      Serial.printf("REMOTE UNLOCK: duration %lu ms adjusted to %lu ms\n",
+                    (unsigned long)durationValue, (unsigned long)requestedDuration);
+    }
+    if (REMOTE_UNLOCK_TEST_MODE) {
+      Serial.println("REMOTE UNLOCK TEST MODE: command received; relay NOT activated.");
+      queueRemoteAck(commandId, nonce, false, "test-mode-no-actuation", 0, expiresAtMs, commandType);
+      return;
+    }
+
+    executeRemoteUnlock(requestedDuration, jsonStringField(commandJson, "requestedByName"));
+    queueRemoteAck(commandId, nonce, true, "", requestedDuration, expiresAtMs, commandType);
+    return;
+  }
+
+  // Website-initiated credential removal. These commands delete stored
+  // credentials only and never touch the relay.
+  if (isCredentialDelete) {
+    String credentialUid = jsonStringField(commandJson, "uid");
+    int templateId = (int)jsonUint64Field(commandJson, "sensorTemplateId");
+    String failure = executeCredentialDelete(commandType, credentialUid, templateId);
+    if (failure.length() == 0) {
+      queueRemoteAck(commandId, nonce, true, "", 0, expiresAtMs, commandType);
+    } else {
+      queueRemoteAck(commandId, nonce, false, failure, 0, expiresAtMs, commandType);
+    }
+    return;
+  }
+
+  // RFID / fingerprint enrollment. The relay is never touched here.
+  if (isRfidEnroll) {
+    startRemoteEnrollment(commandId, nonce, "enroll-rfid", label, expiresAtMs);
+  } else {
+    startRemoteEnrollment(commandId, nonce, "enroll-fingerprint", label, expiresAtMs);
+  }
+}
+
+void processHeartbeatResponse(const String &responseBody) {
+  // A remote unlock reaches the relay first. The credential policy sync does
+  // NVS reads and allow-list writes on every beat, and it is not needed to
+  // release the door, so it used to sit between the command and the relay for
+  // no reason. Every other command keeps the original order: a credential
+  // delete must be followed by the policy sync, never preceded by it, or the
+  // stale allow-list would re-add the card the delete just removed.
+  if (responseBody.indexOf("\"commandType\":\"remote-unlock\"") < 0) {
+    applyAccessPolicy(responseBody);
+    applyHeartbeatCommandResponse(responseBody);
+  } else {
+    applyHeartbeatCommandResponse(responseBody);
+    applyAccessPolicy(responseBody);
+  }
+}
+
+String buildHeartbeatPayload() {
+  String payload = "{\"deviceId\":\"" + String(DEVICE_ID) +
+                   "\",\"firmwareVersion\":\"" + String(FIRMWARE_VERSION) +
+                   "\",\"lockState\":\"" + String((doorUnlocked || partyMode) ? "unlocked" : "locked") +
+                   "\",\"ipAddress\":\"" + WiFi.localIP().toString() + "\"";
+
+  if (pendingRemoteAck.active) {
+    payload += ",\"ackOnly\":true,\"acknowledgement\":{\"commandId\":\"" +
+               pendingRemoteAck.commandId + "\",\"deliveryNonce\":\"" +
+               pendingRemoteAck.deliveryNonce + "\",\"commandType\":\"" +
+               pendingRemoteAck.commandType + "\",\"result\":\"" +
+               String(pendingRemoteAck.success ? "success" : "failed") + "\"";
+    if (pendingRemoteAck.errorCode.length() > 0) {
+      payload += ",\"errorCode\":\"" + pendingRemoteAck.errorCode + "\"";
+    }
+    if (pendingRemoteAck.success && pendingRemoteAck.uid.length() > 0) {
+      payload += ",\"uid\":\"" + pendingRemoteAck.uid + "\"";
+    }
+    if (pendingRemoteAck.success && pendingRemoteAck.sensorTemplateId > 0) {
+      payload += ",\"sensorTemplateId\":" + String(pendingRemoteAck.sensorTemplateId);
+    }
+    payload += ",\"relayMs\":" + String(pendingRemoteAck.relayMs) + "}";
+  } else if (remoteEnrollActive()) {
+    // Keep the controller online without accepting another command while a
+    // technician is scanning a card or finger. The running command is named so
+    // the server can tell this controller when the website cancels it.
+    payload += ",\"ackOnly\":true,\"enrolling\":{\"commandId\":\"" +
+               remoteEnroll.commandId + "\",\"deliveryNonce\":\"" +
+               remoteEnroll.deliveryNonce + "\"}";
+  }
+
+  // Published so the dashboard can import credentials enrolled locally while
+  // the controller was offline. Fingerprint templates never leave the sensor.
+  payload += ",\"inventory\":{\"cards\":\"" + cardsInventory() +
+             "\",\"fingerprints\":\"" + fingerprintsInventory() + "\"}";
+  payload += ",\"accessEvents\":" + accessEventsJson();
+  accessEventsInFlight = localAccessEventCount;
+  payload += "}";
+  return payload;
+}
+
+int performHeartbeatRequest(const String &payload, String &responseBody) {
+  HTTPClient http;
+  // A dead reused session must not stall the poll for five seconds: the next
+  // unlock would wait behind it. The read timeout stays long because the edge
+  // function does its own database work before it answers.
+  http.setConnectTimeout(3000);
+  http.setTimeout(5000);
+  // Keep the TLS session open between beats. A new handshake on every 250 ms
+  // poll cost most of the tap-to-relay delay, so reuse the session instead.
+  http.setReuse(true);
+  supabaseTlsClient.setCACert(SUPABASE_ROOT_CA);
+
+  if (!http.begin(supabaseTlsClient, SUPABASE_HEARTBEAT_URL)) {
+    Serial.println("SUPABASE: HTTPS initialization failed.");
+    supabaseTlsClient.stop();
+    return -1;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("apikey", SUPABASE_PUBLISHABLE_KEY);
+  http.addHeader("x-device-token", DEVICE_TOKEN);
+
+  int httpCode = http.POST(payload);
+  if (httpCode > 0) responseBody = http.getString();
+  http.end();
+  // A reused session the server already closed fails fast. Drop it so the next
+  // poll opens a clean session instead of repeating the same error.
+  if (httpCode <= 0) supabaseTlsClient.stop();
+  return httpCode;
+}
+
+void heartbeatNetworkTask(void *parameter) {
+  (void)parameter;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+    String payload;
+    xSemaphoreTake(heartbeatMutex, portMAX_DELAY);
+    payload = heartbeatRequestPayload;
+    xSemaphoreGive(heartbeatMutex);
+
+    String response;
+    int code = performHeartbeatRequest(payload, response);
+
+    xSemaphoreTake(heartbeatMutex, portMAX_DELAY);
+    heartbeatResponseBody = response;
+    heartbeatResponseCode = code;
+    heartbeatResponseReady = true;
+    heartbeatInFlight = false;
+    xSemaphoreGive(heartbeatMutex);
+  }
+}
+
+void serviceHeartbeatNetwork() {
+  String response;
+  int code = 0;
+  bool ready = false;
+
+  xSemaphoreTake(heartbeatMutex, portMAX_DELAY);
+  if (heartbeatResponseReady) {
+    response = heartbeatResponseBody;
+    code = heartbeatResponseCode;
+    heartbeatResponseBody = "";
+    heartbeatResponseReady = false;
+    ready = true;
+  }
+  xSemaphoreGive(heartbeatMutex);
+
+  if (!ready) return;
+  Serial.printf("SUPABASE HEARTBEAT HTTP: %d\n", code);
+  if (code > 0) {
+    Serial.println(response);
+    if (code == 200) {
+      Serial.println("SUPABASE: Heartbeat accepted.");
+      // Events in this payload were accepted by the server; drop them now so
+      // the next heartbeat does not resend the whole log.
+      if (accessEventsInFlight > 0) {
+        int sent = accessEventsInFlight < localAccessEventCount
+          ? accessEventsInFlight : localAccessEventCount;
+        for (int i = sent; i < localAccessEventCount; i++) {
+          localAccessEvents[i - sent] = localAccessEvents[i];
+        }
+        localAccessEventCount -= sent;
+        accessEventsInFlight = 0;
+      }
+      processHeartbeatResponse(response);
+    }
+  } else {
+    Serial.println("SUPABASE: HTTPS request failed; local access continues.");
+  }
+}
+
+void sendSupabaseHeartbeat() {
+  if (WiFi.status() != WL_CONNECTED || heartbeatTaskHandle == nullptr) return;
+  if (heartbeatInFlight || heartbeatResponseReady) return;
+
+  if (!heartbeatCredentialsConfigured()) {
+    Serial.println("SUPABASE: Fill DEVICE_TOKEN and SUPABASE_PUBLISHABLE_KEY at top of sketch.");
+    return;
+  }
+
+  if (!supabaseClockReady()) {
+    Serial.println("SUPABASE: Waiting for NTP clock before HTTPS heartbeat.");
+    return;
+  }
+
+  xSemaphoreTake(heartbeatMutex, portMAX_DELAY);
+  heartbeatRequestPayload = buildHeartbeatPayload();
+  heartbeatInFlight = true;
+  xSemaphoreGive(heartbeatMutex);
+  xTaskNotifyGive(heartbeatTaskHandle);
+}
+
+// ---------------- Buzzer ----------------
+void beep(int frequency, int duration) { tone(BUZZER, frequency); delay(duration); noTone(BUZZER); }
+void successBeep() { beep(1800, 90); delay(80); beep(2300, 130); }
+void deniedBeep() { beep(700, 160); delay(80); beep(700, 160); delay(80); beep(700, 160); }
+void clickBeep() { beep(1500, 35); }
+
+// ---------------- Display ----------------
+void draw4(const String &a, const String &b, const String &c, const String &d) {
+  oled.clearBuffer(); oled.setFont(u8g2_font_6x12_tf);
+  oled.drawStr(0, 12, a.c_str()); oled.drawStr(0, 27, b.c_str());
+  oled.drawStr(0, 42, c.c_str()); oled.drawStr(0, 57, d.c_str()); oled.sendBuffer();
+}
+
+// Centred text helper for the two status screens. The left margin is kept at
+// 2 px so a wide glyph cannot be cut off at the panel edge.
+void drawCenteredText(const char *text, int y, const uint8_t *font) {
+  oled.setFont(font);
+  int w = (int)oled.getStrWidth(text);
+  int x = (128 - w) / 2;
+  if (x < 2) x = 2;
+  oled.drawStr(x, y, text);
+}
+
+// Uses the largest font whose text fits inside the panel, and centres it without
+// a negative left margin. A long label therefore falls back a font size instead
+// of losing its last glyph at the right edge of the panel.
+void drawCenteredFit(const char *text, int y, const uint8_t *boldFont, const uint8_t *smallFont) {
+  const int maxWidth = 126;
+  const uint8_t *font = boldFont;
+  oled.setFont(font);
+  int width = (int)oled.getStrWidth(text);
+  if (width > maxWidth) {
+    font = smallFont;
+    oled.setFont(font);
+    width = (int)oled.getStrWidth(text);
+  }
+  // Even the small font can be too wide for a long label. The plain text font
+  // keeps the whole string complete rather than clipped.
+  if (width > maxWidth) {
+    font = u8g2_font_6x12_tf;
+    oled.setFont(font);
+    width = (int)oled.getStrWidth(text);
+  }
+  int x = (128 - width) / 2;
+  if (x < 0) x = 0;
+  oled.drawStr(x, y, text);
+}
+
+// Padlock icon drawn from lines and a frame. 18 x 18 px, inside the panel.
+void drawLockIcon(int x, int y, bool open) {
+  if (open) {
+    // Shackle lifts on the right side, so the lock reads as open.
+    oled.drawHLine(x + 4, y, 9);
+    oled.drawVLine(x + 4, y, 6);
+  } else {
+    // Closed shackle: two legs and a top bar.
+    oled.drawHLine(x + 4, y, 10);
+    oled.drawVLine(x + 4, y, 6);
+    oled.drawVLine(x + 13, y, 6);
+  }
+  oled.drawFrame(x, y + 7, 18, 11);
+  oled.drawDisc(x + 9, y + 12, 1);
+  oled.drawVLine(x + 9, y + 13, 2);
+}
+
+// Tiny connection marker for the standby screen's top-right corner. Three
+// rising bars mean online; a slash across them means offline. The whole mark
+// stays in a 14 x 11 px corner, clear of the padlock and the panel edges.
+void drawWifiStatusIcon(bool connected) {
+  oled.drawBox(115, 6, 2, 3);
+  oled.drawBox(119, 4, 2, 5);
+  oled.drawBox(123, 2, 2, 7);
+  if (!connected) oled.drawLine(113, 10, 126, 1);
+}
+
+// Standby padlock: a medium 20 x 22 px lock, larger than the small lock icon
+// used on other screens, and still well clear of the text below it.
+void drawStandbyLockIcon(int x, int y) {
+  oled.drawHLine(x + 3, y, 14);
+  oled.drawVLine(x + 3, y, 7);
+  oled.drawVLine(x + 16, y, 7);
+  oled.drawFrame(x, y + 7, 20, 15);
+  oled.drawDisc(x + 10, y + 13, 1);
+  oled.drawVLine(x + 10, y + 14, 3);
+}
+
+// Standby: medium padlock, bold LOCKED status, short scan hint.
+void drawStandbyScreen() {
+  bool wifiUp = (WiFi.status() == WL_CONNECTED);
+  oled.clearBuffer();
+  drawWifiStatusIcon(wifiUp);
+  standbyWifiShown = wifiUp;
+  drawStandbyLockIcon(54, 0);
+  // A larger bold font for the status word, with the smaller bold font as a
+  // fallback, so the label stays readable and never clips at the edges.
+  drawCenteredFit("LOCKED", 46, u8g2_font_helvB24_tr, u8g2_font_helvB18_tr);
+  drawCenteredText("RFID / Fingerprint", 56, u8g2_font_6x12_tf);
+  drawCenteredText("scan to unlock", 63, u8g2_font_5x8_tf);
+  oled.sendBuffer();
+}
+
+// Party Mode: the relay is held released, so the OLED says so plainly. The
+// normal Wi-Fi marker and lock hints are replaced while the mode is active.
+void drawPartyScreen() {
+  oled.clearBuffer();
+  drawCenteredFit("PARTY MODE", 20, u8g2_font_helvB18_tr, u8g2_font_helvB14_tr);
+  drawCenteredFit("ACTIVE", 44, u8g2_font_helvB24_tr, u8g2_font_helvB18_tr);
+  drawCenteredText("Door held unlocked", 56, u8g2_font_6x12_tf);
+  drawCenteredText("turn off in the app", 63, u8g2_font_5x8_tf);
+  oled.sendBuffer();
+}
+
+// Applies the website Party Mode flag. ON holds the relay energised and keeps
+// the countdown out of the way; OFF restores the standard standby state.
+void applyPartyMode(bool on) {
+  if (on == partyMode) return;
+  partyMode = on;
+  heartbeatNow = true;
+  if (on) {
+    grantBannerActive = false;
+    countdownOffsetMs = 0;
+    doorUnlocked = false;
+    remoteRelayOverride = true;
+    setRelay(true);
+    rgbGreen();
+    reportSinricState(true);
+    if (page == HOME && !remoteEnrollActive()) drawPartyScreen();
+    Serial.println("PARTY MODE: ON - relay held unlocked.");
+  } else {
+    remoteRelayOverride = false;
+    doorUnlocked = false;
+    grantBannerActive = false;
+    countdownOffsetMs = 0;
+    setRelay(false);
+    rgbBlue();
+    reportSinricState(false);
+    if (page == HOME && !remoteEnrollActive()) showAccessWaiting();
+    Serial.println("PARTY MODE: OFF - auto-relock restored.");
+  }
+}
+
+// Access Granted banner: the name (when known) sits under the message.
+void drawGrantedScreen(const String &name) {
+  oled.clearBuffer();
+  // The 9x18 bold font fits the whole phrase on one line, so the banner is a
+  // little larger than before without clipping the last word.
+  drawCenteredFit("Access Granted", 23, u8g2_font_9x18B_tr, u8g2_font_helvB14_tr);
+  if (name.length() > 0) {
+    drawCenteredFit(name.c_str(), 50, u8g2_font_helvB18_tr, u8g2_font_helvB14_tr);
+  }
+  oled.sendBuffer();
+}
+
+// Unlocked: big UNLOCKED status, live seconds left and a draining bar.
+void drawUnlockedScreen(uint32_t remainingMs) {
+  uint32_t total = activeUnlockDurationMs == 0 ? 1 : (uint32_t)activeUnlockDurationMs;
+  if (remainingMs > total) remainingMs = total;
+  // The banner runs inside the same release window, so the seconds are scaled
+  // back up to start at the full duration and still reach 0 at auto-lock.
+  uint32_t totalSeconds = (uint32_t)((total + 999UL) / 1000UL);
+  uint32_t seconds;
+  unsigned long offset = countdownOffsetMs < total ? countdownOffsetMs : 0;
+  if (offset > 0 && total > offset) {
+    unsigned long span = total - offset;
+    seconds = (uint32_t)(((uint64_t)remainingMs * totalSeconds + span - 1) / span);
+    if (seconds > totalSeconds) seconds = totalSeconds;
+  } else {
+    seconds = (remainingMs + 999UL) / 1000UL;
+  }
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%lus", (unsigned long)seconds);
+
+  oled.clearBuffer();
+  drawLockIcon(107, 2, true);
+  drawCenteredText("UNLOCKED", 20, u8g2_font_helvB14_tr);
+  drawCenteredText(buf, 42, u8g2_font_helvB18_tr);
+  oled.drawFrame(8, 52, 112, 9);
+  int fill = (int)(110UL * remainingMs / total);
+  if (fill > 0) oled.drawBox(9, 53, fill > 110 ? 110 : fill, 7);
+  oled.sendBuffer();
+  lastUnlockSecondsShown = (int)seconds;
+}
+
+// Enrollment screens: one bold header and at most one short line, both
+// centred and fully cleared on every call, so no pixel is left behind.
+// The remote enrollment flow asks for a larger header, and for the fingerprint
+// flow a larger detail line too. The 9x18 bold font has a fixed 9 px advance,
+// so 14 glyphs still fit inside the 126 px text area and nothing is clipped.
+void drawEnrollScreen(const char *title, const char *detail, bool largeTitle, bool largeDetail) {
+  oled.clearBuffer();
+  const uint8_t *titleFont = largeTitle ? u8g2_font_9x18B_tr : u8g2_font_helvB18_tr;
+  const uint8_t *detailFont = largeDetail ? u8g2_font_9x18B_tr : u8g2_font_helvB14_tr;
+  if (detail == nullptr || detail[0] == '\0') {
+    drawCenteredFit(title, 38, titleFont, u8g2_font_helvB14_tr);
+  } else {
+    drawCenteredFit(title, 28, titleFont, u8g2_font_helvB14_tr);
+    drawCenteredFit(detail, 52, detailFont, u8g2_font_6x12_tf);
+  }
+  oled.sendBuffer();
+}
+
+// Denied: large bold message over two lines, fully cleared each time. The
+// inverted frame gives the pulse its bright flash without extra timers.
+void drawDeniedScreen(bool inverted) {
+  oled.clearBuffer();
+  if (inverted) {
+    oled.setDrawColor(1);
+    oled.drawBox(0, 0, 128, 64);
+    oled.setDrawColor(0);
+  }
+  drawCenteredFit("ACCESS", 26, u8g2_font_helvB18_tr, u8g2_font_helvB14_tr);
+  drawCenteredFit("DENIED", 52, u8g2_font_helvB18_tr, u8g2_font_helvB14_tr);
+  oled.setDrawColor(1);
+  oled.sendBuffer();
+}
+
+void drawMenuList(const char *heading, const String items[], int count, int selected) {
+  oled.clearBuffer(); oled.setFont(u8g2_font_6x12_tf); oled.drawStr(0, 11, heading);
+  int first = (count > 4 && selected >= 4) ? selected - 3 : 0;
+  for (int row = 0; row < 4 && first + row < count; row++) {
+    String line = String(first + row == selected ? "> " : "  ") + items[first + row];
+    oled.drawStr(0, 25 + row * 10, line.c_str());
+  }
+  oled.sendBuffer();
+}
+
+// ---------------- Joystick ----------------
+int joystick() {
+  int x = analogRead(JOY_X), y = analogRead(JOY_Y);
+  static int oldDirection = 0;
+  int direction = 0;
+  if (x < 1200) direction = 3;
+  else if (x > 2900) direction = 4;
+  else if (y < 1200) direction = 1;
+  else if (y > 2900) direction = 2;
+  if (direction == 0) oldDirection = 0;
+  if (direction && direction != oldDirection && millis() - lastMove > 180) {
+    oldDirection = direction; lastMove = millis(); return direction;
+  }
+  bool sw = digitalRead(JOY_SW);
+  if (sw == LOW && !buttonHeld) { buttonHeld = true; longPressSent = false; buttonStart = millis(); }
+  if (buttonHeld && sw == LOW && !longPressSent && millis() - buttonStart >= LONG_PRESS_MS) {
+    longPressSent = true; return EV_LONGPRESS;
+  }
+  if (buttonHeld && sw == HIGH) { buttonHeld = false; if (!longPressSent) return EV_PRESS; }
+  return EV_NONE;
+}
+
+void showHome();
+bool checkCancelDuringWait() {
+  if (joystick() == EV_LONGPRESS) { taskCancelled = true; showHome(); return true; }
+  return false;
+}
+
+// ---------------- Screens ----------------
+void showHome() {
+  page = HOME; doorUnlocked = false; remoteRelayOverride = false; fpProcessed = false; setRelay(false); rgbBlue();
+  grantBannerActive = false; countdownOffsetMs = 0;
+  if (partyMode) {
+    // Home must not lock a door that Party Mode is holding open.
+    remoteRelayOverride = true;
+    setRelay(true);
+    rgbGreen();
+    drawPartyScreen();
+    return;
+  }
+  drawStandbyScreen();
+}
+void showMainMenu() {
+  page = MENU; rgbBlue();
+  String items[3] = {"System Status", "Relay Control", "Admin"};
+  drawMenuList("MAIN MENU", items, 3, menuPosition);
+}
+void showLogin() {
+  page = LOGIN;
+  oled.clearBuffer(); oled.setFont(u8g2_font_6x12_tf);
+  oled.drawStr(0, 11, "ADMIN LOGIN"); oled.drawStr(0, 24, "ENTER 4-DIGIT PIN");
+  for (int i = 0; i < 4; i++) {
+    int x = 13 + i * 27;
+    oled.drawFrame(x, 29, 20, 23);
+    char digit[2] = {pinCode[i], '\0'};
+    oled.setFont(u8g2_font_7x14_tf);
+    int w = oled.getStrWidth(digit);
+    oled.drawStr(x + (20 - w) / 2, 46, digit);
+    if (i == pinPosition) { oled.drawFrame(x - 2, 27, 24, 27); }
+  }
+  oled.setFont(u8g2_font_5x8_tf);
+  oled.drawStr(0, 63, "UP/DN: digit  LEFT/RIGHT: box  PRESS: OK");
+  oled.sendBuffer();
+}
+void showAdmin() {
+  page = ADMIN; rgbBlue();
+  String items[4] = {"Add Fingerprint", "Add RFID Card", "Remove Finger", "Remove RFID Card"};
+  drawMenuList("ADMIN PANEL", items, 4, adminPosition);
+}
+void showStatus() {
+  page = STATUS_PAGE; rgbBlue();
+  uint32_t cards = prefs.getUInt("count", 0);
+  if (fpReady) finger.getTemplateCount();
+  String fpLine = fpReady ? "Fingerprints: " + String(finger.templateCount) : "R307S: ERROR";
+  draw4("SYSTEM STATUS", "OLED: READY  RFID: READY", fpLine, "Cards: " + String(cards) + "  Hold: Home");
+}
+void showAccessWaiting() {
+  if (partyMode) { rgbGreen(); drawPartyScreen(); return; }
+  rgbBlue();
+  if (!doorUnlocked) { drawStandbyScreen(); return; }
+  unsigned long elapsed = millis() - unlockStarted;
+  uint32_t remainingMs = elapsed >= activeUnlockDurationMs ? 0 : (uint32_t)(activeUnlockDurationMs - elapsed);
+  drawUnlockedScreen(remainingMs);
+}
+void showRelayControl() {
+  page = RELAY_CONTROL; rgbBlue();
+  draw4("RELAY CONTROL", relayOn ? "RELAY: ON" : "RELAY: OFF", "Press: Toggle ON/OFF", "Hold: Home");
+}
+
+// ---------------- PIN ----------------
+void loginAction(int e) {
+  if (e == EV_UP || e == EV_DOWN) {
+    int n = pinCode[pinPosition] - '0'; n = (n + (e == EV_UP ? 1 : 9)) % 10;
+    pinCode[pinPosition] = char('0' + n); clickBeep(); showLogin();
+  } else if (e == EV_LEFT || e == EV_RIGHT) {
+    pinPosition = (pinPosition + (e == EV_RIGHT ? 1 : 3)) % 4; clickBeep(); showLogin();
+  } else if (e == EV_PRESS) {
+    if (pinPosition < 3) { pinPosition++; clickBeep(); showLogin(); }
+    else if (pinCode == ADMIN_PIN) { adminPosition = 0; successBeep(); showAdmin(); }
+    else {
+      rgbRed(); draw4("ACCESS DENIED", "WRONG ADMIN PIN", "PIN reset to 0000", "Hold: Home"); deniedBeep();
+      delay(900); pinCode = "0000"; pinPosition = 0; showLogin();
+    }
+  }
+}
+
+// ---------------- RFID storage ----------------
+String readUID() {
+  String uid = "";
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (rfid.uid.uidByte[i] < 16) uid += "0";
+    uid += String(rfid.uid.uidByte[i], HEX);
+    if (i < rfid.uid.size - 1) uid += " ";
+  }
+  uid.toUpperCase(); return uid;
+}
+int cardCount() { return (int)prefs.getUInt("count", 0); }
+String cardAt(int index) { String key = "card" + String(index); return prefs.getString(key.c_str(), ""); }
+bool cardExists(const String &uid) { for (int i = 0; i < cardCount(); i++) if (compactUid(cardAt(i)) == compactUid(uid)) return true; return false; }
+bool saveCard(const String &uid) {
+  String clean = compactUid(uid);
+  int count = cardCount(); if (clean.length() == 0 || count >= MAX_CARDS || cardExists(clean)) return false;
+  String key = "card" + String(count); prefs.putString(key.c_str(), clean); prefs.putUInt("count", count + 1);
+  clearCardTombstone(clean);
+  heartbeatNow = true;
+  return true;
+}
+bool deleteCardAt(int index) {
+  int count = cardCount(); if (index < 0 || index >= count) return false;
+  for (int i = index; i < count - 1; i++) { String key = "card" + String(i); prefs.putString(key.c_str(), cardAt(i + 1)); }
+  String lastKey = "card" + String(count - 1); prefs.remove(lastKey.c_str()); prefs.putUInt("count", count - 1); return true;
+}
+void haltRFID() { rfid.PICC_HaltA(); rfid.PCD_StopCrypto1(); }
+
+// ---------------- Add RFID ----------------
+void showAddRFID() { page = ADD_RFID; rgbBlue(); drawEnrollScreen("ENROLL MODE", "TAP CARD"); }
+void addCard() {
+  if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) return;
+  String uid = readUID(); bool saved = saveCard(uid); haltRFID();
+  if (saved) { rgbGreen(); drawEnrollScreen("ENROLLED!", cardDisplayName(uid).c_str()); successBeep(); }
+  else { rgbRed(); drawEnrollScreen("ENROLL FAILED", cardExists(uid) ? "ALREADY SAVED" : "MEMORY FULL"); deniedBeep(); }
+  delay(1000); if (page == ADD_RFID) showAdmin();
+}
+
+// ---------------- Fingerprint inventory/enrollment ----------------
+void refreshFingerprintIDs() {
+  fingerprintIDCount = 0;
+  if (!fpReady) return;
+  for (int id = 1; id <= MAX_FINGERPRINT_ID; id++) {
+    if (finger.loadModel(id) == FINGERPRINT_OK) fingerprintIDs[fingerprintIDCount++] = id;
+    if (fingerprintIDCount >= MAX_FINGERPRINT_ID) break;
+  }
+  fpInventoryComplete = true;
+  heartbeatNow = true;
+}
+int nextFingerprintID() {
+  // Rescanning all 127 slots takes several seconds and delayed the enrollment
+  // prompt. The cached inventory is complete after the first scan and is kept
+  // current by addFingerprintInventory()/removeFingerprintInventory().
+  if (!fpInventoryComplete) refreshFingerprintIDs();
+  for (int id = 1; id <= MAX_FINGERPRINT_ID; id++) {
+    bool used = false;
+    for (int j = 0; j < fingerprintIDCount; j++) if (fingerprintIDs[j] == id) { used = true; break; }
+    if (!used) return id;
+  }
+  return MAX_FINGERPRINT_ID + 1;
+}
+bool waitFinger(uint32_t timeoutMs = 30000UL) {
+  unsigned long started = millis();
+  while (millis() - started < timeoutMs) {
+    if (checkCancelDuringWait()) return false;
+    uint8_t r = finger.getImage(); if (r == FINGERPRINT_OK) return true;
+    if (r != FINGERPRINT_NOFINGER) return false; delay(40);
+  }
+  drawEnrollScreen("ENROLL FAILED", "TIMEOUT"); return false;
+}
+bool waitFingerRemoval(uint32_t timeoutMs = 20000UL) {
+  drawEnrollScreen("LIFT FINGER");
+  unsigned long started = millis();
+  while (millis() - started < timeoutMs) {
+    if (checkCancelDuringWait()) return false;
+    if (finger.getImage() == FINGERPRINT_NOFINGER) { delay(300); return true; }
+    delay(40);
+  }
+  drawEnrollScreen("ENROLL FAILED", "TIMEOUT"); return false;
+}
+void enrollFingerprint() {
+  if (!fpReady) { rgbRed(); drawEnrollScreen("ENROLL FAILED", "NO SENSOR"); deniedBeep(); delay(900); showAdmin(); return; }
+  int id = nextFingerprintID();
+  if (id > MAX_FINGERPRINT_ID) { rgbRed(); drawEnrollScreen("ENROLL FAILED", "MEMORY FULL"); deniedBeep(); delay(900); showAdmin(); return; }
+  taskCancelled = false; rgbBlue(); drawEnrollScreen("ENROLL MODE", "PLACE FINGER");
+  if (!waitFinger()) { if (taskCancelled) return; deniedBeep(); delay(700); showAdmin(); return; }
+  uint8_t r = finger.image2Tz(1);
+  if (r != FINGERPRINT_OK) { drawEnrollScreen("ENROLL FAILED", "TRY AGAIN"); deniedBeep(); delay(900); showAdmin(); return; }
+  successBeep(); if (!waitFingerRemoval()) { if (taskCancelled) return; deniedBeep(); delay(700); showAdmin(); return; }
+  drawEnrollScreen("PLACE FINGER", "AGAIN");
+  if (!waitFinger()) { if (taskCancelled) return; deniedBeep(); delay(700); showAdmin(); return; }
+  r = finger.image2Tz(2);
+  if (r != FINGERPRINT_OK) { drawEnrollScreen("ENROLL FAILED", "TRY AGAIN"); deniedBeep(); delay(900); showAdmin(); return; }
+  r = finger.createModel();
+  if (r != FINGERPRINT_OK) { drawEnrollScreen("ENROLL FAILED", "TRY AGAIN"); deniedBeep(); delay(1000); showAdmin(); return; }
+  r = finger.storeModel(id);
+  if (r == FINGERPRINT_OK) { rgbGreen(); drawEnrollScreen("ENROLLED!", fingerDisplayName(id).c_str()); Serial.printf("Fingerprint saved, ID: %d\n", id); addFingerprintInventory(id); successBeep(); }
+  else { rgbRed(); drawEnrollScreen("ENROLL FAILED", "NOT SAVED"); deniedBeep(); }
+  delay(1100); if (page == ADMIN) showAdmin();
+}
+
+// ---------------- Remove fingerprint ----------------
+void showRemoveFP() {
+  page = REMOVE_FP; rgbBlue(); refreshFingerprintIDs();
+  if (fingerprintIDCount == 0) { draw4("REMOVE FINGER", "No fingerprints saved", "Add one first", "Hold: Home"); return; }
+  if (removeFpPosition >= fingerprintIDCount) removeFpPosition = 0;
+  int id = fingerprintIDs[removeFpPosition];
+  draw4("REMOVE FINGERPRINT", "Saved: " + String(fingerprintIDCount), "Fingerprint ID: " + String(id), "UP/DN select PRESS delete");
+}
+void removeFingerprintAction(int e) {
+  if (fingerprintIDCount == 0) { if (e == EV_PRESS) showAdmin(); return; }
+  if (e == EV_UP || e == EV_DOWN) {
+    removeFpPosition = (removeFpPosition + (e == EV_DOWN ? 1 : fingerprintIDCount - 1)) % fingerprintIDCount;
+    clickBeep(); showRemoveFP();
+  } else if (e == EV_PRESS) {
+    int id = fingerprintIDs[removeFpPosition]; uint8_t r = finger.deleteModel(id);
+    if (r == FINGERPRINT_OK) { rgbGreen(); draw4("FINGER REMOVED", "Deleted ID:", String(id), ""); removeFingerprintInventory(id); successBeep(); }
+    else { rgbRed(); draw4("DELETE FAILED", "Sensor error", "ID: " + String(id), ""); deniedBeep(); }
+    delay(1000); showRemoveFP();
+  }
+}
+
+// ---------------- Remove RFID ----------------
+void showRemoveRFID() {
+  page = REMOVE_RFID; rgbBlue(); int count = cardCount();
+  if (count == 0) { draw4("REMOVE RFID", "No cards saved", "Add a card first", "Hold: Home"); return; }
+  if (removeCardPosition >= count) removeCardPosition = count - 1;
+  draw4("REMOVE RFID CARD", "Card " + String(removeCardPosition + 1) + " of " + String(count), cardAt(removeCardPosition), "UP/DN select PRESS delete");
+}
+void removeRFIDAction(int e) {
+  int count = cardCount(); if (count == 0) { if (e == EV_PRESS) showAdmin(); return; }
+  if (e == EV_UP || e == EV_DOWN) { removeCardPosition = (removeCardPosition + (e == EV_DOWN ? 1 : count - 1)) % count; clickBeep(); showRemoveRFID(); }
+  else if (e == EV_PRESS) {
+    String uid = cardAt(removeCardPosition);
+    if (deleteCardAt(removeCardPosition)) { rgbGreen(); draw4("RFID REMOVED", "Deleted Card " + String(removeCardPosition + 1), uid, ""); successBeep(); }
+    else { rgbRed(); draw4("DELETE FAILED", "Please retry", "", ""); deniedBeep(); }
+    delay(900); if (removeCardPosition >= cardCount() && removeCardPosition > 0) removeCardPosition--; showRemoveRFID();
+  }
+}
+
+// ---------------- Credential policy sync ----------------
+String compactUid(const String &uid) {
+  // Match the website's normalisation: separators (space, colon, dash) are not
+  // part of a UID. This keeps a policy UID, an NVS card and a fresh scan
+  // comparable even when they were written in different formats.
+  String out = "";
+  for (size_t i = 0; i < uid.length(); i++) {
+    char c = uid.charAt(i);
+    if (c == ' ' || c == ':' || c == '-' || c == '_' || c == '.') continue;
+    out += c;
+  }
+  out.toUpperCase();
+  return out;
+}
+
+// Normalises a whole CSV of UIDs with compactUid, so a policy entry written
+// with separators or lower case still matches a stored card and a fresh scan.
+String compactUidCsv(const String &csv) {
+  String out = "";
+  int start = 0;
+  while (start < (int)csv.length()) {
+    int comma = csv.indexOf(',', start);
+    String token = compactUid(comma < 0 ? csv.substring(start) : csv.substring(start, comma));
+    start = comma < 0 ? (int)csv.length() : comma + 1;
+    if (token.length() == 0) continue;
+    if (out.length() > 0) out += ",";
+    out += token;
+  }
+  return out;
+}
+
+bool csvHas(const String &csv, const String &value) {
+  if (csv.length() == 0 || value.length() == 0) return false;
+  return ("," + csv + ",").indexOf("," + value + ",") >= 0;
+}
+
+String removeFromCsv(const String &csv, const String &target) {
+  if (csv.length() == 0 || target.length() == 0) return csv;
+  String out = "";
+  int start = 0;
+  while (start < (int)csv.length()) {
+    int comma = csv.indexOf(',', start);
+    String token = comma < 0 ? csv.substring(start) : csv.substring(start, comma);
+    start = comma < 0 ? (int)csv.length() : comma + 1;
+    token.trim();
+    if (token.length() == 0 || token == target) continue;
+    if (out.length() > 0) out += ",";
+    out += token;
+  }
+  return out;
+}
+
+void clearCardTombstone(const String &uid) {
+  String clean = compactUid(uid);
+  if (clean.length() == 0) return;
+  String updated = removeFromCsv(deniedCards, clean);
+  if (updated != deniedCards) {
+    deniedCards = updated;
+    if (prefsReady) prefs.putString("denyCards", deniedCards);
+  }
+}
+
+bool cardDenied(const String &uid) {
+  return csvHas(deniedCards, compactUid(uid));
+}
+
+bool fingerprintDenied(int id) {
+  // No policy stored yet: every slot is denied instead of implicitly allowed.
+  // This keeps a revoked fingerprint from unlocking while the server policy is
+  // missing, stale or still being deployed.
+  if (!accessPolicyApplied) return true;
+  return csvHas(deniedFingerprints, String(id));
+}
+
+void savePolicyValue(const char *key, const String &value, String &current) {
+  if (current == value) return;
+  current = value;
+  if (prefsReady) prefs.putString(key, value);
+}
+
+// Physically drops revoked cards from the NVS allow-list. The deny-list keeps
+// them blocked, but a revoked entry otherwise keeps consuming one of the
+// MAX_CARDS slots forever, and a full list is what made a newly permitted card
+// "recognised but denied".
+void pruneDeniedCards() {
+  if (!prefsReady) return;
+  for (int i = cardCount() - 1; i >= 0; i--) {
+    String uid = compactUid(cardAt(i));
+    if (uid.length() == 0) { deleteCardAt(i); heartbeatNow = true; continue; }
+    if (!cardDenied(uid)) continue;
+    deleteCardAt(i);
+    heartbeatNow = true;
+    Serial.println("POLICY: removed revoked card " + uid);
+  }
+}
+
+// Cards the website currently permits. A card created or re-created in the
+// website is not in the controller's NVS yet; adding it here is what makes it
+// unlock on the next scan instead of being read (and logged) but denied because
+// cardExists() only knew the locally enrolled list. Denied cards are never added.
+void syncAllowedCards(const String &csv) {
+  if (csv.length() == 0) return;
+  pruneDeniedCards();
+  int start = 0;
+  while (start < (int)csv.length()) {
+    int comma = csv.indexOf(',', start);
+    String uid = compactUid(comma < 0 ? csv.substring(start) : csv.substring(start, comma));
+    start = comma < 0 ? (int)csv.length() : comma + 1;
+    if (uid.length() == 0 || cardDenied(uid) || cardExists(uid)) continue;
+    if (cardCount() >= MAX_CARDS) {
+      // Make room by dropping a card the server does not permit. Every permitted
+      // card is in this CSV, so such an entry is revoked, deleted or foreign and
+      // must not keep a valid card out of the allow-list.
+      int evict = -1;
+      for (int i = 0; i < cardCount(); i++) {
+        if (!csvHas(csv, compactUid(cardAt(i)))) { evict = i; break; }
+      }
+      if (evict < 0) {
+        Serial.println("POLICY: allow-list is full of permitted cards; cannot add " + uid);
+        break;
+      }
+      Serial.println("POLICY: evicted stale card " + compactUid(cardAt(evict)));
+      deleteCardAt(evict);
+      heartbeatNow = true;
+    }
+    if (saveCard(uid)) {
+      heartbeatNow = true;
+      Serial.println("POLICY: added allowed card " + uid);
+    }
+  }
+}
+
+void applyAccessPolicy(const String &responseBody) {
+  String policy = jsonObjectField(responseBody, "accessPolicy");
+  if (policy.length() == 0) {
+    // The server omitted the policy (older deployment or a failed policy pass).
+    // Keep the stored deny-list; print it because a controller that has never
+    // received one now denies every fingerprint by design.
+    Serial.println("POLICY: heartbeat carried no accessPolicy; keeping stored deny-list.");
+    return;
+  }
+
+  String cards = compactUidCsv(jsonStringField(policy, "disabledCards"));
+  String fingerprints = jsonStringField(policy, "disabledFingerprints");
+
+  savePolicyValue("denyCards", cards, deniedCards);
+  savePolicyValue("denyFp", fingerprints, deniedFingerprints);
+
+  accessPolicyApplied = true;
+  if (prefsReady) prefs.putBool("policyOk", true);
+
+  // A revoked card must not keep occupying one of the MAX_CARDS NVS slots: a
+  // full list made every newly permitted card impossible to add, so it was read
+  // (and logged) but always denied. Drop revoked entries before syncing.
+  pruneDeniedCards();
+
+  // Order matters: the deny-list is stored before the allow-list is applied, so
+  // a UID that is both denied and permitted is never added to the local list.
+  // The allow-list must be applied on every beat: a revoked card is pruned from
+  // NVS, so without this call an unrevoked card stayed missing from the local
+  // list ("policy refused card missing from allow-list") until a restart.
+  syncAllowedCards(compactUidCsv(jsonStringField(policy, "allowedCards")));
+}
+
+String cardsInventory() {
+  String out = "";
+  int count = cardCount();
+  for (int i = 0; i < count; i++) {
+    String clean = compactUid(cardAt(i));
+    if (clean.length() == 0) continue;
+    if (out.length() > 0) out += ",";
+    out += clean;
+  }
+  return out;
+}
+
+String fingerprintsInventory() {
+  String out = "";
+  for (int i = 0; i < fingerprintIDCount; i++) {
+    if (out.length() > 0) out += ",";
+    out += String(fingerprintIDs[i]);
+  }
+  return out;
+}
+
+void addFingerprintInventory(int id) {
+  for (int i = 0; i < fingerprintIDCount; i++) {
+    if (fingerprintIDs[i] == id) return;
+  }
+  if (fingerprintIDCount < MAX_FINGERPRINT_ID) fingerprintIDs[fingerprintIDCount++] = id;
+  heartbeatNow = true;
+}
+
+void removeFingerprintInventory(int id) {
+  for (int i = 0; i < fingerprintIDCount; i++) {
+    if (fingerprintIDs[i] != id) continue;
+    for (int j = i; j < fingerprintIDCount - 1; j++) fingerprintIDs[j] = fingerprintIDs[j + 1];
+    fingerprintIDCount--;
+    heartbeatNow = true;
+    return;
+  }
+}
+
+int cardIndexByUid(const String &uid) {
+  String target = compactUid(uid);
+  if (target.length() == 0) return -1;
+  for (int i = 0; i < cardCount(); i++) {
+    if (compactUid(cardAt(i)) == target) return i;
+  }
+  return -1;
+}
+
+void clearAllCards() {
+  int count = cardCount();
+  for (int i = 0; i < count; i++) {
+    String key = "card" + String(i);
+    prefs.remove(key.c_str());
+  }
+  prefs.putUInt("count", 0);
+  heartbeatNow = true;
+}
+
+// Deletes one credential or every credential of a type. Returns an empty string
+// on success, otherwise the error code reported to the website.
+String executeCredentialDelete(const String &commandType, const String &uid, int templateId) {
+  if (commandType == "delete-rfid") {
+    int index = cardIndexByUid(uid);
+    // Not found is success: the website asked for the credential to be absent.
+    if (index >= 0 && !deleteCardAt(index)) return "card-delete-failed";
+    heartbeatNow = true;
+    homeRestoreAt = millis() + 1500UL;
+    Serial.printf("REMOTE DELETE: RFID %s removed.\n", uid.c_str());
+    draw4("RFID REMOVED", "Cloud delete", compactUid(uid), "Hold: MENU");
+    return "";
+  }
+
+  if (commandType == "clear-rfid") {
+    clearAllCards();
+    homeRestoreAt = millis() + 1500UL;
+    Serial.println("REMOTE DELETE: all RFID cards removed.");
+    draw4("RFID CLEARED", "All cards removed", "", "Hold: MENU");
+    return "";
+  }
+
+  if (!fpReady) return "fingerprint-sensor-unavailable";
+
+  if (commandType == "delete-fingerprint") {
+    if (templateId < 1 || templateId > MAX_FINGERPRINT_ID) return "invalid-fingerprint-id";
+    // Not found is success: the credential is already absent.
+    if (finger.loadModel(templateId) == FINGERPRINT_OK) {
+      if (finger.deleteModel(templateId) != FINGERPRINT_OK) return "fingerprint-delete-failed";
+    }
+    removeFingerprintInventory(templateId);
+    heartbeatNow = true;
+    homeRestoreAt = millis() + 1500UL;
+    Serial.printf("REMOTE DELETE: fingerprint slot %d removed.\n", templateId);
+    draw4("FINGER REMOVED", "Sensor ID: " + String(templateId), "Cloud delete", "Hold: MENU");
+    return "";
+  }
+
+  if (commandType == "clear-fingerprint") {
+    if (finger.emptyDatabase() != FINGERPRINT_OK) return "fingerprint-clear-failed";
+    fingerprintIDCount = 0;
+    fpInventoryComplete = true;
+    heartbeatNow = true;
+    homeRestoreAt = millis() + 1500UL;
+    Serial.println("REMOTE DELETE: all fingerprint templates removed.");
+    draw4("FINGERPRINTS CLEARED", "All templates removed", "", "Hold: MENU");
+    return "";
+  }
+
+  return "unsupported-command";
+}
+
+// The R307S cannot list its templates in one command. Scan one slot at a time
+// while the controller is idle, so the first heartbeat after boot can publish
+// fingerprints that were enrolled locally before the website existed.
+void serviceFingerprintInventory() {
+  if (!fpReady || fpInventoryComplete || remoteEnrollActive() || page != HOME || doorUnlocked) return;
+  if (millis() - fpInventoryLastAt < 180) return;
+  fpInventoryLastAt = millis();
+
+  int id = fpInventoryNextId++;
+  if (finger.loadModel(id) == FINGERPRINT_OK) addFingerprintInventory(id);
+  if (fpInventoryNextId > MAX_FINGERPRINT_ID) {
+    fpInventoryComplete = true;
+    heartbeatNow = true;
+    Serial.printf("SUPABASE: fingerprint inventory complete (%d saved).\n", fingerprintIDCount);
+  }
+}
+
+// ---------------- Credential display names ----------------
+// The name an administrator gave a credential in the website arrives with the
+// enrollment command's label. It is kept in NVS so the OLED can show it later.
+String nameKey(const String &kind, const String &ref) {
+  String key = (kind == "rfid") ? ("nR" + compactUid(ref)) : ("nF" + ref);
+  if (key.length() > 15) key = key.substring(0, 15);
+  return key;
+}
+String credentialName(const String &kind, const String &ref) {
+  if (!prefsReady) return "";
+  return prefs.getString(nameKey(kind, ref).c_str(), "");
+}
+void rememberCredentialName(const String &kind, const String &ref, const String &name) {
+  if (!prefsReady) return;
+  String clean = name;
+  clean.trim();
+  if (clean.length() == 0) return;
+  prefs.putString(nameKey(kind, ref).c_str(), clean.substring(0, 24));
+}
+String cardDisplayName(const String &uid) {
+  String name = credentialName("rfid", uid);
+  if (name.length() > 0) return name;
+  String clean = compactUid(uid);
+  if (clean.length() > 4) clean = clean.substring(clean.length() - 4);
+  return "Card " + clean;
+}
+String fingerDisplayName(int id) {
+  String name = credentialName("fp", String(id));
+  if (name.length() > 0) return name;
+  return "Fingerprint " + String(id);
+}
+
+// Shows the Access Granted banner. The countdown starts after the banner ends.
+void showGrantedScreen(const String &name) {
+  grantBannerActive = true;
+  grantBannerStartedAt = millis();
+  drawGrantedScreen(name);
+}
+
+// ---------------- Access/relay ----------------
+void granted(const String &name) {
+  activeUnlockDurationMs = configuredUnlockDurationMs;
+  remoteRelayOverride = false;
+  doorUnlocked = true;
+  unlockStarted = millis();
+  setRelay(true);
+  rgbGreen();
+  countdownOffsetMs = 0;
+  grantBannerActive = false;
+  if (page == HOME) {
+    // A release too short for the banner goes straight to the countdown.
+    if (activeUnlockDurationMs > GRANT_BANNER_MS + 500) showGrantedScreen(name);
+    else drawUnlockedScreen(activeUnlockDurationMs);
+  }
+  else {
+    String holdLine = "Auto OFF " + String(configuredUnlockDurationMs / 1000.0f, 1) + "s";
+    draw4("ACCESS GRANTED", "DOOR: UNLOCKED", "RELAY: ON", holdLine);
+  }
+  Serial.println("ACCESS GRANTED - RELAY ON");
+  successBeep();
+  reportSinricState(true);
+}
+void denied() {
+  doorUnlocked = false; setRelay(false); rgbRed();
+  // A short two-frame pulse: normal, then inverted, so a rejected scan reads
+  // clearly. The total wait is the same 700 ms, so no timer changes.
+  drawDeniedScreen();
+  Serial.println("ACCESS DENIED"); deniedBeep();
+  delay(220);
+  drawDeniedScreen(true);
+  delay(120);
+  drawDeniedScreen(false);
+  delay(360);
+  if (partyMode) {
+    // Party Mode is never interrupted by a rejected scan: the relay stays on.
+    setRelay(true);
+    rgbGreen();
+    if (page == HOME) drawPartyScreen();
+    return;
+  }
+  if (page == HOME) showAccessWaiting();
+}
+void accessRFID() {
+  if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) return;
+  String uid = readUID(); Serial.print("Scanned UID: "); Serial.println(uid);
+  bool known = cardExists(uid);
+  bool revoked = cardDenied(uid);
+  bool allowed = known && !revoked;
+  if (revoked) Serial.println("POLICY: refused revoked card " + compactUid(uid));
+  else if (!known) Serial.println("POLICY: refused card missing from allow-list " + compactUid(uid));
+  haltRFID();
+  queueLocalAccessEvent("rfid", compactUid(uid), allowed);
+  if (allowed) granted(cardDisplayName(uid)); else denied();
+}
+void accessFingerprint() {
+  if (!fpReady) return;
+  uint8_t r = finger.getImage();
+  if (r == FINGERPRINT_NOFINGER) { fpProcessed = false; return; }
+  if (r != FINGERPRINT_OK || fpProcessed) return;
+  fpProcessed = true; draw4("FINGER DETECTED", "Verifying...", "Please wait", "");
+  r = finger.image2Tz(1);
+  if (r != FINGERPRINT_OK) {
+    queueLocalAccessEvent("fingerprint", "unknown", false);
+    denied();
+    return;
+  }
+  r = finger.fingerFastSearch();
+  if (r == FINGERPRINT_OK) {
+    Serial.print("Fingerprint ID: "); Serial.println(finger.fingerID);
+    bool revoked = fingerprintDenied(finger.fingerID);
+    bool allowed = !revoked;
+    if (revoked) {
+      Serial.println(accessPolicyApplied
+        ? "POLICY: refused revoked fingerprint slot " + String(finger.fingerID)
+        : "POLICY: refused fingerprint slot " + String(finger.fingerID) + " (no policy applied yet)");
+    }
+    queueLocalAccessEvent("fingerprint", String(finger.fingerID), allowed);
+    if (allowed) granted(fingerDisplayName(finger.fingerID)); else denied();
+  } else if (r == FINGERPRINT_NOTFOUND) {
+    queueLocalAccessEvent("fingerprint", "unknown", false);
+    denied();
+  }
+}
+
+// ---------------- Push exit switch (GPIO 3) ----------------
+// A request-to-exit button wired from GPIO 3 to GND. Pressing it releases the
+// door locally and queues an exit event for the next heartbeat. The event is
+// queued even before NTP is ready: its timestamp is sent empty and the edge
+// function stamps the receipt time, so an exit press is never lost.
+void serviceExitSwitch() {
+  static bool lastPressed = false;
+  static bool reported = false;
+  static unsigned long changedAt = 0;
+  const bool pressed = digitalRead(EXIT_SWITCH_PIN) == LOW;
+  if (pressed != lastPressed) {
+    lastPressed = pressed;
+    changedAt = millis();
+    return;
+  }
+  if (millis() - changedAt < EXIT_DEBOUNCE_MS) return;
+  if (!pressed) { reported = false; return; }
+  if (reported) return;
+  reported = true;
+  Serial.println("EXIT SWITCH: GPIO 3 pressed - releasing door");
+  queueLocalAccessEvent("exit", "gpio-3", true);
+  clickBeep();
+  granted("Exit Button");
+}
+
+// ---------------- Cloud-initiated RFID / fingerprint enrollment ----------------
+// The flow is a small state machine driven from loop(), so heartbeats, the
+// joystick and relay auto-lock are never blocked for the whole enrollment.
+void rejectRemoteEnrollment(const String &commandId, const String &nonce,
+                            const String &commandType, uint64_t expiresAtMs,
+                            const String &errorCode) {
+  remoteEnrollCooldownUntil = millis() + 5000UL;
+  queueRemoteAck(commandId, nonce, false, errorCode, 0, expiresAtMs, commandType);
+  rgbRed();
+  deniedBeep();
+  homeRestoreAt = millis() + 2000UL;
+  drawEnrollScreen("ENROLL FAILED", errorCode.indexOf("timeout") >= 0 ? "TIMEOUT" : "TRY AGAIN");
+  Serial.printf("REMOTE ENROLL: rejected (%s)\n", errorCode.c_str());
+}
+
+void completeRemoteEnrollment(const String &uid, int sensorTemplateId) {
+  remoteEnrollCooldownUntil = millis() + 5000UL;
+  String commandId = remoteEnroll.commandId;
+  String nonce = remoteEnroll.deliveryNonce;
+  String commandType = remoteEnroll.commandType;
+  uint64_t expiresAtMs = remoteEnroll.expiresAtMs;
+  String enrollLabel = remoteEnroll.label;
+
+  remoteEnrollPhase = RE_IDLE;
+  remoteEnroll = RemoteEnrollJob();
+
+  queueRemoteAck(commandId, nonce, true, "", 0, expiresAtMs,
+                 commandType, uid, sensorTemplateId);
+  rgbGreen();
+  successBeep();
+  homeRestoreAt = millis() + 1500UL;
+  if (commandType == "enroll-rfid") {
+    rememberCredentialName("rfid", uid, enrollLabel);
+    drawEnrollScreen("ENROLLED!", cardDisplayName(uid).c_str());
+    Serial.printf("REMOTE ENROLL: RFID saved %s\n", uid.c_str());
+  } else {
+    addFingerprintInventory(sensorTemplateId);
+    rememberCredentialName("fp", String(sensorTemplateId), enrollLabel);
+    drawEnrollScreen("ENROLLED!", fingerDisplayName(sensorTemplateId).c_str());
+    Serial.printf("REMOTE ENROLL: fingerprint saved ID %d\n", sensorTemplateId);
+  }
+  page = HOME;
+}
+
+void failRemoteEnrollment(const String &errorCode) {
+  if (!remoteEnrollActive()) return;
+  remoteEnrollCooldownUntil = millis() + 5000UL;
+  String commandId = remoteEnroll.commandId;
+  String nonce = remoteEnroll.deliveryNonce;
+  String commandType = remoteEnroll.commandType;
+  uint64_t expiresAtMs = remoteEnroll.expiresAtMs;
+
+  remoteEnrollPhase = RE_IDLE;
+  remoteEnroll = RemoteEnrollJob();
+
+  queueRemoteAck(commandId, nonce, false, errorCode, 0, expiresAtMs, commandType);
+  rgbRed();
+  deniedBeep();
+  homeRestoreAt = millis() + 2000UL;
+  drawEnrollScreen("ENROLL FAILED", errorCode.indexOf("timeout") >= 0 ? "TIMEOUT" : "TRY AGAIN");
+  Serial.printf("REMOTE ENROLL: failed (%s)\n", errorCode.c_str());
+  page = HOME;
+}
+
+// Leaves enrollment mode at once when the website closes or cancels the
+// dialog. Nothing was stored, and the server already owns the command state, so
+// no acknowledgement is sent and standby returns immediately.
+void cancelRemoteEnrollment() {
+  if (!remoteEnrollActive()) return;
+  remoteEnrollCooldownUntil = millis() + 3000UL;
+  remoteEnrollPhase = RE_IDLE;
+  remoteEnroll = RemoteEnrollJob();
+  taskCancelled = true;
+  homeRestoreAt = 0;
+  page = HOME;
+  grantBannerActive = false;
+  showAccessWaiting();
+  Serial.println("REMOTE ENROLL: cancelled by website.");
+}
+
+void startRemoteEnrollment(const String &commandId, const String &nonce,
+                           const String &commandType, const String &label,
+                           uint64_t expiresAtMs) {
+  int templateId = 0;
+
+  if (commandType == "enroll-fingerprint") {
+    if (!fpReady) {
+      rejectRemoteEnrollment(commandId, nonce, commandType, expiresAtMs, "fingerprint-sensor-unavailable");
+      return;
+    }
+    templateId = nextFingerprintID();
+    if (templateId > MAX_FINGERPRINT_ID) {
+      rejectRemoteEnrollment(commandId, nonce, commandType, expiresAtMs, "storage-full");
+      return;
+    }
+  } else {
+    if (cardCount() >= MAX_CARDS) {
+      rejectRemoteEnrollment(commandId, nonce, commandType, expiresAtMs, "storage-full");
+      return;
+    }
+  }
+
+  remoteEnroll.commandId = commandId;
+  remoteEnroll.deliveryNonce = nonce;
+  remoteEnroll.commandType = commandType;
+  remoteEnroll.label = label;
+  remoteEnroll.expiresAtMs = expiresAtMs;
+  remoteEnroll.templateId = templateId;
+  remoteEnroll.startedAt = millis();
+  remoteEnroll.phaseAt = millis();
+  remoteEnroll.lastKeepaliveAt = millis();
+  taskCancelled = false;
+  page = HOME;
+  rgbBlue();
+
+  if (commandType == "enroll-rfid") {
+    remoteEnrollPhase = RE_RFID;
+    drawEnrollScreen("ENROLL MODE", "TAP CARD", true, false);
+    Serial.println("REMOTE ENROLL: waiting for RFID card.");
+  } else {
+    remoteEnrollPhase = RE_FP_FIRST;
+    drawEnrollScreen("ENROLL MODE", "PLACE FINGER", true, true);
+    Serial.printf("REMOTE ENROLL: fingerprint slot %d, waiting for finger.\n", templateId);
+  }
+}
+
+void serviceRemoteEnrollment() {
+  if (!remoteEnrollActive()) return;
+
+  unsigned long now = millis();
+  uint64_t nowMs = (uint64_t)time(nullptr) * 1000ULL;
+
+  if (now - remoteEnroll.startedAt >= ENROLL_TIMEOUT_MS ||
+      (remoteEnroll.expiresAtMs > 0 && nowMs > 0 && nowMs >= remoteEnroll.expiresAtMs)) {
+    failRemoteEnrollment("enrollment-timeout");
+    return;
+  }
+
+  // Keep the dashboard's "online" state alive while nobody is at the keypad.
+  if (now - remoteEnroll.lastKeepaliveAt >= ENROLL_KEEPALIVE_MS) {
+    remoteEnroll.lastKeepaliveAt = now;
+    lastHeartbeatAttempt = now;
+    lastSupabaseHeartbeat = now;
+    sendSupabaseHeartbeat();
+    now = millis();
+  }
+
+  if (remoteEnroll.commandType == "enroll-rfid") {
+    if (!rfid.PICC_IsNewCardPresent()) return;
+    if (!rfid.PICC_ReadCardSerial()) return;
+
+    String uid = readUID();
+    haltRFID();
+
+    if (cardExists(uid)) {
+      failRemoteEnrollment("duplicate-card");
+      return;
+    }
+    if (cardCount() >= MAX_CARDS) {
+      failRemoteEnrollment("storage-full");
+      return;
+    }
+    if (!saveCard(uid) || compactUid(cardAt(cardCount() - 1)) != compactUid(uid)) {
+      failRemoteEnrollment("storage-write-failed");
+      return;
+    }
+    completeRemoteEnrollment(uid, 0);
+    return;
+  }
+
+  // The R307S needs a short gap between packets; the local enrollment code
+  // uses 40 ms, so the cloud flow must not poll faster than that.
+  if (now - remoteEnroll.lastSensorPoll < 40) return;
+  remoteEnroll.lastSensorPoll = now;
+
+  switch (remoteEnrollPhase) {
+    case RE_FP_FIRST: {
+      if (now - remoteEnroll.phaseAt >= FP_FIRST_TIMEOUT_MS) {
+        failRemoteEnrollment("fingerprint-timeout");
+        return;
+      }
+      uint8_t r = finger.getImage();
+      if (r == FINGERPRINT_NOFINGER) return;
+      if (r != FINGERPRINT_OK) {
+        failRemoteEnrollment("fingerprint-sensor-error");
+        return;
+      }
+      if (finger.image2Tz(1) != FINGERPRINT_OK) {
+        failRemoteEnrollment("fingerprint-capture-failed");
+        return;
+      }
+      // Slot 1 now holds this finger. A high-speed search detects an existing
+      // template before the user is asked for a second capture.
+      if (finger.fingerFastSearch() == FINGERPRINT_OK) {
+        failRemoteEnrollment("duplicate-fingerprint");
+        return;
+      }
+      remoteEnrollPhase = RE_FP_REMOVE;
+      remoteEnroll.phaseAt = millis();
+      successBeep();
+      drawEnrollScreen("LIFT FINGER", nullptr, true, true);
+      return;
+    }
+
+    case RE_FP_REMOVE: {
+      if (now - remoteEnroll.phaseAt >= FP_REMOVE_TIMEOUT_MS) {
+        failRemoteEnrollment("fingerprint-remove-timeout");
+        return;
+      }
+      uint8_t r = finger.getImage();
+      if (r == FINGERPRINT_NOFINGER) {
+        remoteEnrollPhase = RE_FP_SECOND;
+        remoteEnroll.phaseAt = millis();
+        drawEnrollScreen("PLACE FINGER", "AGAIN", true, true);
+      }
+      return;
+    }
+
+    case RE_FP_SECOND: {
+      if (now - remoteEnroll.phaseAt >= FP_SECOND_TIMEOUT_MS) {
+        failRemoteEnrollment("fingerprint-timeout");
+        return;
+      }
+      uint8_t r = finger.getImage();
+      if (r == FINGERPRINT_NOFINGER) return;
+      if (r != FINGERPRINT_OK) {
+        failRemoteEnrollment("fingerprint-sensor-error");
+        return;
+      }
+      if (finger.image2Tz(2) != FINGERPRINT_OK) {
+        failRemoteEnrollment("fingerprint-capture-failed");
+        return;
+      }
+      if (finger.createModel() != FINGERPRINT_OK) {
+        failRemoteEnrollment("fingerprint-mismatch");
+        return;
+      }
+      if (finger.storeModel(remoteEnroll.templateId) != FINGERPRINT_OK) {
+        failRemoteEnrollment("fingerprint-store-failed");
+        return;
+      }
+      // Never report success unless the template can be loaded back.
+      if (finger.loadModel(remoteEnroll.templateId) != FINGERPRINT_OK) {
+        finger.deleteModel(remoteEnroll.templateId);
+        failRemoteEnrollment("fingerprint-verify-failed");
+        return;
+      }
+      completeRemoteEnrollment("", remoteEnroll.templateId);
+      return;
+    }
+
+    default:
+      return;
+  }
+}
+
+// ---------------- Menu actions ----------------
+void mainMenuAction(int e) {
+  if (e == EV_UP || e == EV_DOWN) { menuPosition = (menuPosition + (e == EV_DOWN ? 1 : 2)) % 3; clickBeep(); String items[3] = {"System Status", "Relay Control", "Admin"}; drawMenuList("MAIN MENU", items, 3, menuPosition); }
+  else if (e == EV_PRESS) {
+    clickBeep();
+    if (menuPosition == 0) showStatus();
+    else if (menuPosition == 1) showRelayControl();
+    else { page = LOGIN; pinCode = "0000"; pinPosition = 0; showLogin(); }
+  }
+}
+void adminAction(int e) {
+  if (e == EV_UP) { adminPosition = (adminPosition + 3) % 4; clickBeep(); showAdmin(); }
+  else if (e == EV_DOWN) { adminPosition = (adminPosition + 1) % 4; clickBeep(); showAdmin(); }
+  else if (e == EV_PRESS) {
+    clickBeep();
+    if (adminPosition == 0) enrollFingerprint();
+    else if (adminPosition == 1) showAddRFID();
+    else if (adminPosition == 2) { removeFpPosition = 0; showRemoveFP(); }
+    else { removeCardPosition = 0; showRemoveRFID(); }
+  }
+}
+
+// ---------------- Setup ----------------
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUZZER, OUTPUT); pinMode(JOY_SW, INPUT_PULLUP); analogReadResolution(12);
+  pinMode(RELAY_PIN, OUTPUT); setRelay(false); // Keep relay OFF at startup.
+  pinMode(EXIT_SWITCH_PIN, INPUT_PULLUP); // Exit button closes to GND.
+  Wire.begin(OLED_SDA, OLED_SCL); oled.begin();
+  rgb.begin(); rgb.setBrightness(45); rgbStartup();
+  SPI.begin(RFID_SCK, RFID_MISO, RFID_MOSI, RFID_SS); rfid.PCD_Init();
+  fingerSerial.begin(57600, SERIAL_8N1, FP_RX, FP_TX); finger.begin(57600); delay(200); fpReady = finger.verifyPassword();
+  if (fpReady) { finger.getTemplateCount(); Serial.print("Saved fingerprints: "); Serial.println(finger.templateCount); }
+  prefsReady = prefs.begin("doorlock", false);
+  if (!prefsReady) {
+    Serial.println("NVS ERROR: persistent storage unavailable; remote unlock disabled.");
+  } else {
+    deniedCards = prefs.getString("denyCards", "");
+    deniedFingerprints = prefs.getString("denyFp", "");
+    accessPolicyApplied = prefs.getBool("policyOk", false);
+    // Keep the last website duration across reboots until the first heartbeat.
+    unsigned long storedDuration = prefs.getUInt("unlockMs", UNLOCK_DURATION);
+    if (storedDuration >= 500 && storedDuration <= MAX_REMOTE_UNLOCK_MS) {
+      configuredUnlockDurationMs = storedDuration;
+      activeUnlockDurationMs = storedDuration;
+    }
+  }
+
+  supabaseTlsClient.setCACert(SUPABASE_ROOT_CA);
+
+  heartbeatMutex = xSemaphoreCreateMutex();
+  if (heartbeatMutex != nullptr) {
+    xTaskCreatePinnedToCore(heartbeatNetworkTask, "supabase-hb", 10240, nullptr, 1,
+                            &heartbeatTaskHandle, 0);
+  }
+  Serial.println("SMART GLASS DOOR LOCK"); Serial.println("RFID / OLED / BUZZER / JOYSTICK READY");
+  Serial.println(fpReady ? "R307S READY" : "R307S ERROR"); Serial.println("Relay output initialized OFF on GPIO7");
+  Serial.printf("DEVICE ID: %s\n", DEVICE_ID);
+  Serial.printf("FIRMWARE: %s\n", FIRMWARE_VERSION);
+
+  // Start Wi-Fi. Local RFID/fingerprint access remains available without cloud.
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(wifiSSID, wifiPassword);
+  Serial.println("WIFI: Connecting; local access remains available.");
+
+  // Sinric Pro is optional. Leave its placeholders for now to keep it disabled.
+  // Enter your own current Sinric values later to re-enable the original integration.
+  if (sinricCredentialsConfigured()) {
+    setupSinricPro();
+  } else {
+    Serial.println("SINRIC: Credentials not configured; Sinric integration skipped.");
+  }
+
+  // Begin NTP setup; heartbeat waits for a valid clock before TLS validation.
+  configTime(0, 0, "pool.ntp.org", "time.google.com");
+  ntpStarted = true;
+
+  successBeep(); showHome();
+}
+
+// ---------------- Main loop ----------------
+void loop() {
+  serviceHeartbeatNetwork();
+  bool wifiConnected = (WiFi.status() == WL_CONNECTED);
+
+  // The standby screen shows the connection marker. Redraw it only when the
+  // state changes, and only while standby is visible, so other screens never
+  // flicker and no timer is touched.
+  if (wifiConnected != standbyWifiShown && page == HOME && !doorUnlocked &&
+      !partyMode && !grantBannerActive && homeRestoreAt == 0 && !remoteEnrollActive()) {
+    drawStandbyScreen();
+  }
+
+  if (wifiConnected) {
+    if (!wasWiFiConnected) {
+      Serial.print("WIFI: Connected. IP: ");
+      Serial.println(WiFi.localIP());
+      // Force an immediate heartbeat after initial connection or reconnection.
+      lastSupabaseHeartbeat = 0;
+      wasWiFiConnected = true;
+    }
+
+    if (sinricStarted) {
+      SinricPro.handle();
+    }
+
+    bool heartbeatDue = heartbeatNow
+      || (pendingRemoteAck.active
+        ? (millis() - lastHeartbeatAttempt >= ACK_RETRY_INTERVAL)
+        : remoteEnrollActive()
+          ? (millis() - lastHeartbeatAttempt >= ENROLL_KEEPALIVE_MS)
+          : (lastSupabaseHeartbeat == 0 || millis() - lastSupabaseHeartbeat >= HEARTBEAT_INTERVAL));
+
+    if (heartbeatDue) {
+      heartbeatNow = false;
+      lastHeartbeatAttempt = millis();
+      lastSupabaseHeartbeat = millis();
+      sendSupabaseHeartbeat();
+    }
+  } else {
+    wasWiFiConnected = false;
+    if (millis() - lastWiFiAttempt >= WIFI_RECONNECT_INTERVAL) {
+      lastWiFiAttempt = millis();
+      Serial.println("WIFI: Waiting for connection...");
+      WiFi.reconnect();
+    }
+  }
+
+  serviceExitSwitch();
+  int e = joystick();
+  if (e == EV_LONGPRESS) {
+    if (remoteEnrollActive()) {
+      failRemoteEnrollment("cancelled-by-user");
+      return;
+    }
+    if (page == HOME) showMainMenu();
+    else showHome();
+    return;
+  }
+
+  // The Access Granted banner holds for about one second, then the countdown
+  // replaces it. A release shorter than the banner goes straight to standby.
+  if (grantBannerActive &&
+      (!doorUnlocked || millis() - grantBannerStartedAt >= GRANT_BANNER_MS)) {
+    grantBannerActive = false;
+    countdownOffsetMs = GRANT_BANNER_MS;
+    lastUnlockSecondsShown = -1;
+    if (doorUnlocked && !remoteRelayOverride && page == HOME) {
+      unsigned long elapsed = millis() - unlockStarted;
+      uint32_t remainingMs = elapsed >= activeUnlockDurationMs ? 0 : (uint32_t)(activeUnlockDurationMs - elapsed);
+      drawUnlockedScreen(remainingMs);
+    }
+  }
+
+  if (doorUnlocked && !remoteRelayOverride && millis() - unlockStarted >= activeUnlockDurationMs) {
+    doorUnlocked = false;
+    grantBannerActive = false;
+    countdownOffsetMs = 0;
+    if (partyMode) {
+      // The access pulse ended, but Party Mode keeps the relay released.
+      setRelay(true);
+      rgbGreen();
+      if (page == HOME) drawPartyScreen();
+      reportSinricState(true);
+    } else {
+      setRelay(false);
+      if (page == HOME) showAccessWaiting();
+      reportSinricState(false);
+      Serial.println("DOOR LOCKED - RELAY OFF");
+    }
+  }
+
+  // Refresh the countdown once per second while the relay is released.
+  if (doorUnlocked && !remoteRelayOverride && page == HOME && !grantBannerActive) {
+    unsigned long elapsed = millis() - unlockStarted;
+    uint32_t remainingMs = elapsed >= activeUnlockDurationMs ? 0 : (uint32_t)(activeUnlockDurationMs - elapsed);
+    uint32_t seconds = (remainingMs + 999UL) / 1000UL;
+    if ((int)seconds != lastUnlockSecondsShown) drawUnlockedScreen(remainingMs);
+  }
+
+  // Enrollment/delete confirmation screens disappear on their own.
+  if (homeRestoreAt != 0 && (long)(millis() - homeRestoreAt) >= 0) {
+    homeRestoreAt = 0;
+    rgbOff();
+    if (page == HOME && !doorUnlocked) showAccessWaiting();
+  }
+
+  if (remoteEnrollActive()) {
+    serviceRemoteEnrollment();
+    delay(2);
+    return;
+  }
+
+  serviceFingerprintInventory();
+
+  switch (page) {
+    case HOME:
+      // A short press opens the menu too, so the joystick always has an
+      // immediate response; holding it still returns Home from any screen.
+      if (e == EV_PRESS && !remoteEnrollActive()) { showMainMenu(); break; }
+      if (!doorUnlocked && millis() > remoteEnrollCooldownUntil) { accessRFID(); if (!doorUnlocked) accessFingerprint(); }
+      break;
+    case MENU: mainMenuAction(e); break;
+    case LOGIN: loginAction(e); break;
+    case ADMIN: adminAction(e); break;
+    case ADD_RFID: addCard(); break;
+    case REMOVE_FP: removeFingerprintAction(e); break;
+    case REMOVE_RFID: removeRFIDAction(e); break;
+    case STATUS_PAGE: if (e == EV_PRESS) showMainMenu(); break;
+    case RELAY_CONTROL:
+      if (partyMode) { if (e == EV_PRESS) clickBeep(); drawPartyScreen(); break; }
+      if (e == EV_PRESS) {
+        if (!relayOn) {
+          granted(); // Timed unlock with the website duration; auto-lock in loop().
+        } else {
+          doorUnlocked = false;
+          remoteRelayOverride = false;
+          setRelay(false);
+          reportSinricState(false);
+        }
+        clickBeep();
+        showRelayControl();
+      }
+      break;
+  }
+  // Short yield between passes: the heartbeat response is applied at the top of
+  // the loop, so this delay is part of the tap-to-relay time.
+  delay(2);
+}

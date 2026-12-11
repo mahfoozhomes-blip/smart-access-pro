@@ -259,7 +259,7 @@ function DeviceForm({
       const value = Number(current.unlockDurationMs) || 3000;
       return {
         ...current,
-        unlockDurationMs: Math.min(10000, Math.max(500, Math.round(value) + delta)),
+        unlockDurationMs: Math.min(20000, Math.max(500, Math.round(value) + delta)),
       };
     });
   };
@@ -279,7 +279,7 @@ function DeviceForm({
       // The field accepts any millisecond value while typing (1200, 2500, …)
       // and is only clamped once, on save.
       const unlockDurationMs = Math.min(
-        10000,
+        20000,
         Math.max(500, Math.round(Number(draft.unlockDurationMs) || 3000)),
       );
       await data.saveDevice({
@@ -351,7 +351,7 @@ function DeviceForm({
         <Field
           label="Unlock duration (ms)"
           htmlFor="dev-duration"
-          hint="500–10 000 ms in 500 ms steps. Use the buttons on a phone, arrow keys on a keyboard, or type a value such as 1200 or 2500."
+          hint="500–20 000 ms in 500 ms steps. Use the buttons on a phone, arrow keys on a keyboard, or type a value such as 1200 or 2500."
         >
           <div className="flex items-stretch gap-1.5">
             <button
@@ -368,7 +368,7 @@ function DeviceForm({
               type="number"
               inputMode="numeric"
               min={500}
-              max={10000}
+              max={20000}
               step={500}
               value={draft.unlockDurationMs}
               onChange={(e) => {
@@ -382,14 +382,14 @@ function DeviceForm({
               type="button"
               aria-label="Increase unlock duration by 500 milliseconds"
               onClick={() => stepDuration(500)}
-              disabled={draft.unlockDurationMs >= 10000}
+              disabled={draft.unlockDurationMs >= 20000}
               className="inline-flex w-12 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#0f1622] text-[15px] font-semibold text-navy-700 transition hover:border-emerald-300/30 hover:text-brand-300 disabled:cursor-not-allowed disabled:opacity-40 sm:w-11"
             >
               +
             </button>
           </div>
           <div className="mt-1.5 flex flex-wrap gap-1">
-            {[500, 1200, 2000, 2500, 3000, 5000, 10000].map((value) => (
+            {[500, 1200, 2000, 2500, 3000, 5000, 10000, 15000, 20000].map((value) => (
               <button
                 key={value}
                 type="button"

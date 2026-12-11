@@ -62,7 +62,7 @@ Response:
   "heartbeatIntervalMs": 30000,
   "commandPollIntervalMs": 250,
   "unlockDurationMs": 3000,
-  "maxUnlockDurationMs": 10000,
+  "maxUnlockDurationMs": 20000,
   "command": null
 }
 ```
@@ -84,8 +84,9 @@ parallel with the rest of the beat so a short interval stays cheap.
 `unlockDurationMs` is the release time configured in Access Control → Edit
 Controller. Every heartbeat echoes it, so firmware can apply a changed value
 without waiting for the next remote-unlock command. It is always between 500 and
-10 000 ms (default 3000) and is the value the backend also stamps into the next
-remote-unlock command.
+20 000 ms (default 3000) and is the value the backend also stamps into the next
+remote-unlock command. The web form offers presets up to 20 000 ms (15 s and
+20 s included), so firmware must accept the full range.
 
 The same value must govern **every** unlock source: RFID, fingerprint, the GPIO
 3 exit button input (when the firmware applies a timed release), and remote
@@ -142,7 +143,7 @@ X-Device-Id / X-Device-Token
       "commandType": "remote-unlock",
       "requestedAt": "2026-01-01T10:00:00.000Z",
       "expiresAt": "2026-01-01T10:00:20.000Z",
-      "unlockDurationMs": 10000
+      "unlockDurationMs": 15000
     }
   ],
   "serverTime": "2026-01-01T10:00:02.000Z"
@@ -151,7 +152,7 @@ X-Device-Id / X-Device-Token
 
 `unlockDurationMs` is the timed release the firmware must honour (for example
 5000 keeps the relay released for about five seconds). Values are milliseconds
-between 500 and 10 000; never hold the relay longer than 10 s. If the field is
+between 500 and 20 000; never hold the relay longer than 20 s. If the field is
 missing, fall back to the heartbeat's value, then to 3000 ms.
 
 The hold must be measured from the moment the relay is energised, with a
@@ -261,7 +262,7 @@ void loop() {
     lastHeartbeat = millis();
   }
 
-  if (millis() - lastPoll > 1500) {
+  if (millis() - lastPoll >= commandPollIntervalMs) {   // 250 ms from the beat
     Command command;
     if (fetchPendingCommand(command)) {
       if (command.expiresAt > nowEpochMs() && !wasProcessed(command.commandId)) {

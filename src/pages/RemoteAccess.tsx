@@ -161,7 +161,7 @@ function EntranceCard({ device }: { device: Device }) {
     setOptimistic('unlocked');
     optimisticTimer.current = window.setTimeout(
       () => setOptimistic('idle'),
-      Math.min(Math.max(device.unlockDurationMs, 500), 10_000) + 1_200,
+      Math.min(Math.max(device.unlockDurationMs, 500), 20_000) + 1_200,
     );
   };
 

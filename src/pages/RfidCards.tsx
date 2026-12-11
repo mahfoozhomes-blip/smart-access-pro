@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Icon } from '../components/Icon';
 import {
@@ -30,6 +30,7 @@ import {
 import { formatDate, normalizeUid } from '../lib/format';
 import { ROLES, ROLE_SHORT } from '../lib/permissions';
 import type { CredentialRole, RfidCard, Role } from '../lib/types';
+import { cancelEnrollment } from '../services/unlockService';
 import type { EnrollmentOutcome } from '../services/unlockService';
 import { useAuth, useData } from '../state/AppProvider';
 
@@ -513,6 +514,8 @@ function AddRfidModal({ open, onClose }: { open: boolean; onClose: () => void })
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<EnrollmentOutcome | null>(null);
+  // The command the server queued for the running card read, if any.
+  const pendingCommand = useRef<string | null>(null);
 
   const eligible = data.devices.filter((device) => device.capabilities.rfidEnrollment);
   const online = eligible.filter((device) => device.status === 'online');
@@ -522,6 +525,11 @@ function AddRfidModal({ open, onClose }: { open: boolean; onClose: () => void })
   const people = useMemo(() => credentialPeople(data.users, data.tenants), [data.users, data.tenants]);
 
   const close = () => {
+    // Closing the dialog also stops the controller: the queued enrollment is
+    // cancelled, so the OLED leaves ENROLL MODE within a beat instead of
+    // waiting for its 90 second fallback timeout.
+    if (pendingCommand.current) void cancelEnrollment(pendingCommand.current);
+    pendingCommand.current = null;
     setLabel('');
     setUid('');
     setAssignedUserId('');
@@ -597,8 +605,16 @@ function AddRfidModal({ open, onClose }: { open: boolean; onClose: () => void })
     }
     setBusy(true);
     try {
-      const result = await data.startEnrollment(device.deviceId, 'rfid', label.trim() || 'RFID card');
+      const result = await data.startEnrollment(
+        device.deviceId,
+        'rfid',
+        label.trim() || 'RFID card',
+        (commandId) => {
+          pendingCommand.current = commandId;
+        },
+      );
       setOutcome(result);
+      if (result.ok) pendingCommand.current = null;
       if (!result.ok) {
         toast.error('Card read not completed', result.message);
         return;
@@ -656,7 +672,7 @@ function AddRfidModal({ open, onClose }: { open: boolean; onClose: () => void })
       description="Read a card through the controller, or record a UID you already know."
       footer={
         <>
-          <Button variant="secondary" onClick={close} disabled={busy}>
+          <Button variant="secondary" onClick={close}>
             Cancel
           </Button>
           {mode === 'read' ? (

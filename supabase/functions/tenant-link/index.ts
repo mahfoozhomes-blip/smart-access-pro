@@ -493,7 +493,7 @@ Deno.serve(async (req: Request) => {
     // release time governs every access method immediately.
     const durationValue = Number(context.device.unlockDurationMs ?? 3000);
     const unlockDurationMs = Number.isFinite(durationValue)
-      ? Math.min(Math.max(Math.round(durationValue), 500), 10_000)
+      ? Math.min(Math.max(Math.round(durationValue), 500), 20_000)
       : 3000;
 
     const command = {

@@ -377,6 +377,8 @@ export async function performEnrollment(options: {
   device: Device;
   kind: 'fingerprint' | 'rfid';
   label: string;
+  /** Fires once the server queues the command, so the dialog can cancel it. */
+  onCommandId?: (commandId: string) => void;
 }): Promise<EnrollmentOutcome> {
   const { repo, device, kind, label } = options;
   if (device.status !== 'online') {
@@ -441,6 +443,8 @@ export async function performEnrollment(options: {
         throw new Error('The server returned an invalid enrollment expiry time.');
       }
 
+      options.onCommandId?.(result.commandId);
+
       const deadline = expiresAt + 5000;
       let readErrors = 0;
 
@@ -491,6 +495,15 @@ export async function performEnrollment(options: {
           };
         }
 
+        if (status === 'cancelled') {
+          return {
+            ok: false,
+            requestId: result.commandId,
+            message: 'Enrollment was cancelled, so the controller left enrollment mode.',
+            simulated: false,
+          };
+        }
+
         if (status === 'failed' || status === 'expired') {
           const errorCode = typeof payload.errorCode === 'string' ? payload.errorCode : '';
           const normalizedCode = errorCode.toLowerCase();
@@ -528,6 +541,22 @@ export async function performEnrollment(options: {
   }
 
   throw new Error('Unsupported repository mode.');
+}
+
+/**
+ * Cancels a queued enrollment so the controller stops waiting for a card or a
+ * finger. The hardware reads the cancelled command on its next keepalive beat.
+ * A failed cancel is harmless: the controller still has its own timeout.
+ */
+export async function cancelEnrollment(commandId: string): Promise<void> {
+  if (!commandId) return;
+  try {
+    await supabase.functions.invoke('request-enrollment', {
+      body: { action: 'cancel', commandId },
+    });
+  } catch {
+    // The controller's fallback timeout still leaves enrollment mode.
+  }
 }
 
 export interface CredentialDeleteOutcome {
@@ -571,25 +600,26 @@ export async function performCredentialDelete(options: {
     };
   }
 
-  if (device.status !== 'online') {
-    return {
-      ok: false,
-      message: 'The controller is offline, so the credential could not be deleted from the sensor. Nothing was removed.',
-      simulated: false,
-    };
-  }
-
   const capability = kind === 'fingerprint'
     ? device.capabilities.fingerprintEnrollment
     : device.capabilities.rfidEnrollment;
 
+  // Firmware that cannot erase a credential still leaves it blocked: the website
+  // writes a permanent deletion marker and the heartbeat keeps the credential on
+  // the deny-list. The website row is removed either way, so a delete never
+  // fails only because the hardware cannot act on it.
   if (!capability) {
     return {
-      ok: false,
-      message: 'This controller firmware does not support remote credential deletion.',
+      ok: true,
+      message: 'The controller cannot erase this credential, so the backend now blocks it. Nothing was changed on the device.',
       simulated: false,
     };
   }
+
+  // A delete no longer needs the controller to be online. The command is stored
+  // durably and the controller runs it on its next heartbeat, so the website
+  // record goes at once and the hardware copy follows when the device checks in.
+  const deviceOnline = device.status === 'online';
 
   try {
     const { data, error } = await invokeCredentialCommand({
@@ -618,10 +648,12 @@ export async function performCredentialDelete(options: {
     const expiry = Date.parse(result.expiresAt);
     if (!Number.isFinite(expiry)) throw new Error('The server returned an invalid delete expiry time.');
 
-    if (options.waitForAck === false) {
+    if (options.waitForAck === false || !deviceOnline) {
       return {
         ok: true,
-        message: 'The controller deletion was queued and will run on its next heartbeat.',
+        message: deviceOnline
+          ? 'The controller deletion was queued and will run on its next heartbeat.'
+          : 'The controller is offline. The credential is blocked now and will be erased from the device automatically when it reconnects.',
         simulated: false,
       };
     }
@@ -679,9 +711,15 @@ export async function performCredentialDelete(options: {
       simulated: false,
     };
   } catch (error) {
+    // The website still removes the record. The heartbeat queues the hardware
+    // delete again from the deletion marker and the controller's own inventory,
+    // so a failed request here delays the cleanup instead of leaving a ghost the
+    // administrator has to reconcile by hand.
     return {
-      ok: false,
-      message: error instanceof Error ? error.message : 'The delete request failed.',
+      ok: true,
+      message: error instanceof Error
+        ? `The credential is blocked now and the device cleanup will retry automatically. (${error.message})`
+        : 'The credential is blocked now and the device cleanup will retry automatically.',
       simulated: false,
     };
   }

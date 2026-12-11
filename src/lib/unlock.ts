@@ -17,7 +17,7 @@ export const UNLOCK_COMMAND_TTL_MS = 20_000;
 /** Clock-skew tolerance applied to acknowledgements (server and device clocks). */
 export const ACK_CLOCK_SKEW_TOLERANCE_MS = 15_000;
 /** Firmware-enforced maximum relay release time; never indefinite. */
-export const MAX_UNLOCK_DURATION_MS = 10_000;
+export const MAX_UNLOCK_DURATION_MS = 20_000;
 
 export interface BuildUnlockCommandInput {
   user: AppUser;

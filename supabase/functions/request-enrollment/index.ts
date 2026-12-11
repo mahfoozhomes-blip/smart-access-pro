@@ -76,7 +76,8 @@ Deno.serve(async (req: Request) => {
 
     const deviceId = body.deviceId;
     const kind = body.kind;
-    const action = body.action === "delete" || body.action === "clear"
+    const action = body.action === "delete" || body.action === "clear" ||
+        body.action === "cancel"
       ? body.action
       : "enroll";
     const label = typeof body.label === "string" ? body.label.trim().slice(0, 80) : "";
@@ -85,22 +86,26 @@ Deno.serve(async (req: Request) => {
       : "";
     const sensorTemplateId = Number(body.sensorTemplateId);
 
-    if (!validId(deviceId)) return reply({ error: "Invalid device ID" }, 400);
-    if (kind !== "rfid" && kind !== "fingerprint") {
-      return reply({ error: "Credential kind must be rfid or fingerprint" }, 400);
-    }
-    if (action === "enroll" && !label) {
-      return reply({ error: "Enrollment label is required" }, 400);
-    }
-    if (action === "delete" && kind === "rfid" && !/^[0-9A-F]{4,40}$/.test(uid)) {
-      return reply({ error: "A valid RFID UID is required" }, 400);
-    }
-    if (
-      action === "delete" &&
-      kind === "fingerprint" &&
-      (!Number.isInteger(sensorTemplateId) || sensorTemplateId < 1 || sensorTemplateId > 127)
-    ) {
-      return reply({ error: "A valid fingerprint sensor ID is required" }, 400);
+    // A cancel names an existing command instead of a device and a credential
+    // kind, so the new-command checks below do not apply to it.
+    if (action !== "cancel") {
+      if (!validId(deviceId)) return reply({ error: "Invalid device ID" }, 400);
+      if (kind !== "rfid" && kind !== "fingerprint") {
+        return reply({ error: "Credential kind must be rfid or fingerprint" }, 400);
+      }
+      if (action === "enroll" && !label) {
+        return reply({ error: "Enrollment label is required" }, 400);
+      }
+      if (action === "delete" && kind === "rfid" && !/^[0-9A-F]{4,40}$/.test(uid)) {
+        return reply({ error: "A valid RFID UID is required" }, 400);
+      }
+      if (
+        action === "delete" &&
+        kind === "fingerprint" &&
+        (!Number.isInteger(sensorTemplateId) || sensorTemplateId < 1 || sensorTemplateId > 127)
+      ) {
+        return reply({ error: "A valid fingerprint sensor ID is required" }, 400);
+      }
     }
 
     const { data: profile, error: profileError } = await admin
@@ -159,6 +164,74 @@ Deno.serve(async (req: Request) => {
       return reply({ error: "Credential management permission denied" }, 403);
     }
 
+    // Closing the enrollment dialog must not leave the controller waiting for a
+    // card or a finger. The command is marked cancelled here, and the device
+    // learns that on its next keepalive beat, so it leaves enrollment mode at
+    // once instead of waiting for its own 90 second fallback timeout. The
+    // browser can still disappear without cancelling; the timeout stays then.
+    if (action === "cancel") {
+      const cancelId = typeof body.commandId === "string" ? body.commandId.trim() : "";
+      if (!/^cmd_[A-Za-z0-9_]{8,80}$/.test(cancelId)) {
+        return reply({ error: "A valid enrollment command ID is required" }, 400);
+      }
+
+      const { data: commandRow, error: commandError } = await admin
+        .from("app_records")
+        .select("payload,owner_uid")
+        .eq("collection_name", "enrollmentCommands")
+        .eq("record_id", cancelId)
+        .maybeSingle();
+
+      if (commandError) {
+        console.error("Enrollment cancel lookup failed:", commandError);
+        return reply({ error: "Could not cancel the enrollment" }, 500);
+      }
+      if (!commandRow) return reply({ success: true, commandId: cancelId, status: "missing" });
+
+      const cancelPayload = (commandRow.payload ?? {}) as Record<string, unknown>;
+      const commandAction = String(cancelPayload.action ?? "enroll");
+      if (commandAction !== "enroll") {
+        return reply({ error: "Only an enrollment can be cancelled" }, 409);
+      }
+
+      const ownsCommand = commandRow.owner_uid === authUser.id ||
+        cancelPayload.requestedBy === authUser.id ||
+        role === "owner";
+      if (!ownsCommand) return reply({ error: "You cannot cancel this enrollment" }, 403);
+
+      if (cancelPayload.status !== "pending") {
+        return reply({
+          success: true,
+          commandId: cancelId,
+          status: String(cancelPayload.status ?? ""),
+        });
+      }
+
+      const cancelledAt = new Date().toISOString();
+      const { error: cancelError } = await admin
+        .from("app_records")
+        .update({
+          payload: {
+            ...cancelPayload,
+            status: "cancelled",
+            result: "cancelled",
+            errorCode: "cancelled-by-user",
+            cancelledAt,
+          },
+          updated_at: cancelledAt,
+        })
+        .eq("collection_name", "enrollmentCommands")
+        .eq("record_id", cancelId)
+        .filter("payload->>status", "eq", "pending");
+
+      if (cancelError) {
+        console.error("Enrollment cancel update failed:", cancelError);
+        return reply({ error: "Could not cancel the enrollment" }, 500);
+      }
+
+      return reply({ success: true, commandId: cancelId, status: "cancelled" });
+    }
+
     const { data: deviceRecord, error: deviceError } = await admin
       .from("app_records")
       .select("payload")
@@ -191,11 +264,18 @@ Deno.serve(async (req: Request) => {
     const lastSeen = Date.parse(String(device.lastSeen ?? ""));
     const ageMs = Date.now() - lastSeen;
 
+    // Enrollment needs the controller now: it waits for a card or a finger and
+    // expires in 90 seconds. A delete or a clear is durable instead. The command
+    // row is stored and the controller runs it on the first heartbeat that sees
+    // it, so an offline controller must not block removing the credential from
+    // the website. The deletion marker keeps it blocked until the hardware copy
+    // is gone.
     if (
-      device.status !== "online" ||
-      !Number.isFinite(lastSeen) ||
-      ageMs < -15000 ||
-      ageMs > 90000
+      action === "enroll" &&
+      (device.status !== "online" ||
+        !Number.isFinite(lastSeen) ||
+        ageMs < -15000 ||
+        ageMs > 90000)
     ) {
       return reply({ error: "Controller is offline or heartbeat is stale" }, 409);
     }
