@@ -77,6 +77,8 @@ export interface DeviceCapabilities {
   remoteUnlock: boolean;
   rfidEnrollment: boolean;
   fingerprintEnrollment: boolean;
+  /** BLE proximity pairing and scanning. Missing means supported by the firmware. */
+  proximityEnrollment?: boolean;
 }
 
 export interface Device {
@@ -99,6 +101,10 @@ export interface Device {
    */
   partyMode?: boolean;
   partyModeUpdatedAt?: string | null;
+  /** RSSI threshold in dBm for 1 m proximity unlock (about -60 to -65). */
+  proximityRssiThreshold?: number;
+  /** Milliseconds to wait after a proximity unlock before it can trigger again. */
+  proximityCooldownMs?: number;
   capabilities: DeviceCapabilities;
   ipAddress?: string | null;
   /** Last RFID/fingerprint inventory reported by the controller (for reconciliation). */
@@ -109,8 +115,8 @@ export interface Device {
 
 export type CredentialRole = Role | 'unknown';
 
-/** The three independent ways a person can be granted access. */
-export type AccessMethod = 'remote' | 'rfid' | 'fingerprint';
+/** The independent ways a person can be granted access. */
+export type AccessMethod = 'remote' | 'rfid' | 'fingerprint' | 'proximity';
 
 export interface RfidCard {
   cardId: string;
@@ -140,6 +146,25 @@ export interface FingerprintRecord {
   registeredAt: string;
   enabled: boolean;
   /** True while an access revoke disabled this fingerprint record. */
+  suspendedForAccess?: boolean;
+  source: 'demo' | 'device';
+}
+
+/** A bonded phone that may unlock the door by Bluetooth proximity. */
+export interface ProximityCredential {
+  proximityId: string;
+  /** Normalised BLE identity: phone MAC/identity address or IRK identifier. */
+  bleAddress: string;
+  /** Optional long-term key reported by the controller during pairing. */
+  irk?: string;
+  label: string;
+  assignedUserId: string | null;
+  assignedName: string;
+  role: CredentialRole;
+  entranceId: string;
+  registeredAt: string;
+  enabled: boolean;
+  /** True while an access revoke disabled this proximity credential. */
   suspendedForAccess?: boolean;
   source: 'demo' | 'device';
 }
@@ -179,6 +204,7 @@ export interface Tenant {
 export type CredentialType =
   | 'rfid'
   | 'fingerprint'
+  | 'proximity'
   | 'remote'
   | 'admin'
   /** Physical GPIO 3 push exit switch; no credential or account is involved. */
@@ -301,6 +327,7 @@ export interface CollectionMap {
   tenants: Tenant;
   rfidCards: RfidCard;
   fingerprintRecords: FingerprintRecord;
+  proximityCredentials: ProximityCredential;
   accessEvents: AccessEvent;
   unlockCommands: UnlockCommand;
   cameras: CameraConfig;

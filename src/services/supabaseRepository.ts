@@ -122,7 +122,7 @@ export class SupabaseRepository implements Repository {
     // import plus a website-created row). Removing one ID must remove every
     // duplicate that describes the same card or sensor slot, otherwise the
     // deleted card reappears after the next heartbeat.
-    if (name === 'rfidCards' || name === 'fingerprintRecords') {
+    if (name === 'rfidCards' || name === 'fingerprintRecords' || name === 'proximityCredentials') {
       const { data: rows, error: readError } = await supabase
         .from('app_records')
         .select('record_id,payload')
@@ -139,11 +139,19 @@ export class SupabaseRepository implements Repository {
             idsToDelete.add(String((row as { record_id: string }).record_id));
           }
         }
-      } else {
+      } else if (name === 'fingerprintRecords') {
         const targetSlot = Number(targetPayload.sensorTemplateId);
         for (const row of rows ?? []) {
           const payload = (row as { payload?: Record<string, unknown> }).payload ?? {};
           if (Number.isInteger(targetSlot) && Number(payload.sensorTemplateId) === targetSlot) {
+            idsToDelete.add(String((row as { record_id: string }).record_id));
+          }
+        }
+      } else {
+        const targetAddress = String(targetPayload.bleAddress ?? '');
+        for (const row of rows ?? []) {
+          const payload = (row as { payload?: Record<string, unknown> }).payload ?? {};
+          if (targetAddress && String(payload.bleAddress ?? '') === targetAddress) {
             idsToDelete.add(String((row as { record_id: string }).record_id));
           }
         }

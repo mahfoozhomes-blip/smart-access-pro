@@ -82,15 +82,17 @@ export class DemoRepository implements Repository {
 
   async remove(name: CollectionName, id: string): Promise<void> {
     const field = ID_FIELD[name];
-    if (name === 'rfidCards' || name === 'fingerprintRecords') {
+    if (name === 'rfidCards' || name === 'fingerprintRecords' || name === 'proximityCredentials') {
       const target = this.rows(name).find((r) => r[field] === id);
       const targetPayload = (target ?? {}) as Record<string, unknown>;
       const removeIds = new Set<string>([id]);
       for (const row of this.rows(name)) {
         if (name === 'rfidCards') {
           if (String(row.uid ?? '') === String(targetPayload.uid ?? '')) removeIds.add(String(row[field]));
-        } else {
+        } else if (name === 'fingerprintRecords') {
           if (Number(row.sensorTemplateId) === Number(targetPayload.sensorTemplateId)) removeIds.add(String(row[field]));
+        } else {
+          if (String(row.bleAddress ?? '') === String(targetPayload.bleAddress ?? '')) removeIds.add(String(row[field]));
         }
       }
       this.db[name] = this.rows(name).filter((r) => !removeIds.has(String(r[field])));

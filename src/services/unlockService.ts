@@ -362,11 +362,126 @@ async function pollForAcknowledgement(
   return null;
 }
 
+export interface ProximityPairingLink {
+  ok: boolean;
+  linkId?: string;
+  token?: string;
+  expiresAt?: string;
+  message: string;
+  simulated: boolean;
+}
+
+export interface ProximityPairingLinkStatus {
+  linkId: string;
+  status: string;
+  commandStatus: string | null;
+  consumed: boolean;
+  expiresAt: string;
+  assignedName: string;
+  label: string;
+  bleAddress: string | null;
+  proximityId: string | null;
+  consumedAt: string | null;
+}
+
+/**
+ * Creates a one-time pairing link. The tenant opens the link on their phone
+ * and pairs with Web Bluetooth without a portal login. The link expires after
+ * 15 minutes and is consumed when the phone is saved.
+ */
+export async function createProximityPairingLink(options: {
+  repo: Repository;
+  device: Device;
+  label: string;
+  assignedUserId: string;
+  assignedName: string;
+  role: string;
+}): Promise<ProximityPairingLink> {
+  const { repo, device, label, assignedUserId, assignedName, role } = options;
+  if (repo.mode === 'demo') {
+    await sleep(600);
+    return {
+      ok: true,
+      linkId: `plink_demo_${Date.now()}`,
+      token: 'demo-pairing-link-token-not-live',
+      expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+      message: 'DEMO: pairing link generated. Live pairing needs the Supabase backend.',
+      simulated: true,
+    };
+  }
+  if (repo.mode !== 'supabase') {
+    return { ok: false, message: 'Pairing links require the Supabase backend.', simulated: false };
+  }
+  try {
+    const { data, error } = await supabase.functions.invoke('request-enrollment', {
+      body: {
+        action: 'create-proximity-link',
+        deviceId: device.deviceId,
+        kind: 'proximity',
+        label,
+        assignedUserId,
+        assignedName,
+        role,
+      },
+    });
+    if (error) {
+      throw new Error(await edgeFunctionErrorMessage(error, 'Could not create the pairing link.'));
+    }
+    const result = data as {
+      success?: boolean;
+      linkId?: string;
+      token?: string;
+      expiresAt?: string;
+      error?: string;
+    } | null;
+    if (!result?.success || !result.linkId || !result.token || !result.expiresAt) {
+      throw new Error(result?.error || 'The server did not return a valid pairing link.');
+    }
+    return {
+      ok: true,
+      linkId: result.linkId,
+      token: result.token,
+      expiresAt: result.expiresAt,
+      message: 'Pairing link created.',
+      simulated: false,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      message: error instanceof Error ? error.message : 'Could not create the pairing link.',
+      simulated: false,
+    };
+  }
+}
+
+export async function getProximityPairingLinkStatus(
+  linkId: string,
+): Promise<ProximityPairingLinkStatus | null> {
+  const { data, error } = await supabase.functions.invoke('request-enrollment', {
+    body: { action: 'proximity-link-status', linkId },
+  });
+  if (error) return null;
+  const result = data as { success?: boolean; link?: ProximityPairingLinkStatus } | null;
+  return result?.success && result.link ? result.link : null;
+}
+
+export async function cancelProximityPairingLink(linkId: string): Promise<void> {
+  try {
+    await supabase.functions.invoke('request-enrollment', {
+      body: { action: 'cancel-proximity-link', linkId },
+    });
+  } catch {
+    // The link expires by itself if cancellation cannot be delivered.
+  }
+}
+
 export interface EnrollmentOutcome {
   ok: boolean;
   requestId?: string;
   sensorTemplateId?: number;
   uid?: string;
+  bleAddress?: string;
+  irk?: string;
   message: string;
   simulated: boolean;
 }
@@ -375,7 +490,7 @@ export interface EnrollmentOutcome {
 export async function performEnrollment(options: {
   repo: Repository;
   device: Device;
-  kind: 'fingerprint' | 'rfid';
+  kind: 'fingerprint' | 'rfid' | 'proximity';
   label: string;
   /** Fires once the server queues the command, so the dialog can cancel it. */
   onCommandId?: (commandId: string) => void;
@@ -391,7 +506,9 @@ export async function performEnrollment(options: {
 
   const capability = kind === 'fingerprint'
     ? device.capabilities.fingerprintEnrollment
-    : device.capabilities.rfidEnrollment;
+    : kind === 'rfid'
+      ? device.capabilities.rfidEnrollment
+      : device.capabilities.proximityEnrollment !== false;
 
   if (!capability) {
     return { ok: false, message: 'This controller firmware does not support this enrollment type.', simulated: false };
@@ -399,14 +516,20 @@ export async function performEnrollment(options: {
 
   if (repo.mode === 'demo') {
     await sleep(1800);
+    const demoAddress = Array.from({ length: 6 }, () =>
+      Math.floor(Math.random() * 256).toString(16).padStart(2, '0').toUpperCase(),
+    ).join(':');
     return {
       ok: true,
       requestId: createId('enr'),
       sensorTemplateId: kind === 'fingerprint' ? Math.floor(Math.random() * 90) + 10 : undefined,
       uid: kind === 'rfid' ? `UID-${Math.floor(Math.random() * 8000) + 1000}` : undefined,
+      bleAddress: kind === 'proximity' ? demoAddress : undefined,
       message: kind === 'fingerprint'
         ? 'DEMO: enrollment simulated. No fingerprint was captured.'
-        : 'DEMO: card read simulated. No physical RFID card was scanned.',
+        : kind === 'rfid'
+          ? 'DEMO: card read simulated. No physical RFID card was scanned.'
+          : 'DEMO: Bluetooth pairing simulated. No phone was connected.',
       simulated: true,
     };
   }
@@ -473,6 +596,8 @@ export async function performEnrollment(options: {
         if (status === 'completed') {
           const uid = typeof payload.uid === 'string' ? payload.uid : undefined;
           const sensorTemplateId = Number(payload.sensorTemplateId);
+          const bleAddress = typeof payload.bleAddress === 'string' ? payload.bleAddress : undefined;
+          const irk = typeof payload.irk === 'string' ? payload.irk : undefined;
 
           if (kind === 'rfid' && !uid) {
             throw new Error('The controller reported success but did not return an RFID UID.');
@@ -485,11 +610,17 @@ export async function performEnrollment(options: {
             throw new Error('The controller reported success but did not return a valid fingerprint template ID.');
           }
 
+          if (kind === 'proximity' && (!bleAddress || !/^[A-Za-z0-9:_-]{4,64}$/.test(bleAddress))) {
+            throw new Error('The controller reported success but did not return a valid Bluetooth identifier.');
+          }
+
           return {
             ok: true,
             requestId: result.commandId,
             uid: kind === 'rfid' ? uid : undefined,
             sensorTemplateId: kind === 'fingerprint' ? sensorTemplateId : undefined,
+            bleAddress: kind === 'proximity' ? bleAddress : undefined,
+            irk: kind === 'proximity' ? irk : undefined,
             message: 'Enrollment confirmed by the controller.',
             simulated: false,
           };
@@ -573,10 +704,11 @@ export interface CredentialDeleteOutcome {
 export async function performCredentialDelete(options: {
   repo: Repository;
   device: Device;
-  kind: 'rfid' | 'fingerprint';
+  kind: 'rfid' | 'fingerprint' | 'proximity';
   target: 'single' | 'all';
   uid?: string;
   sensorTemplateId?: number;
+  bleAddress?: string;
   /**
    * Defaults to true. `false` returns as soon as the controller command exists,
    * which lets a user delete queue every credential quickly. The command row is
@@ -585,7 +717,7 @@ export async function performCredentialDelete(options: {
    */
   waitForAck?: boolean;
 }): Promise<CredentialDeleteOutcome> {
-  const { repo, device, kind, target, uid, sensorTemplateId } = options;
+  const { repo, device, kind, target, uid, sensorTemplateId, bleAddress } = options;
 
   if (repo.mode === 'demo') {
     await sleep(700);
@@ -602,7 +734,9 @@ export async function performCredentialDelete(options: {
 
   const capability = kind === 'fingerprint'
     ? device.capabilities.fingerprintEnrollment
-    : device.capabilities.rfidEnrollment;
+    : kind === 'rfid'
+      ? device.capabilities.rfidEnrollment
+      : device.capabilities.proximityEnrollment !== false;
 
   // Firmware that cannot erase a credential still leaves it blocked: the website
   // writes a permanent deletion marker and the heartbeat keeps the credential on
@@ -628,6 +762,7 @@ export async function performCredentialDelete(options: {
       action: target === 'all' ? 'clear' : 'delete',
       uid: kind === 'rfid' ? uid : undefined,
       sensorTemplateId: kind === 'fingerprint' ? sensorTemplateId : undefined,
+      bleAddress: kind === 'proximity' ? bleAddress : undefined,
     });
 
     if (error) {

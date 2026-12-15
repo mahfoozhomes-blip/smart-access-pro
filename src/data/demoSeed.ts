@@ -7,6 +7,7 @@ import type {
   FingerprintRecord,
   Floor,
   Invitation,
+  ProximityCredential,
   RfidCard,
   Tenant,
   UnlockCommand,
@@ -40,6 +41,7 @@ export interface DemoDatabase {
   tenants: Tenant[];
   rfidCards: RfidCard[];
   fingerprintRecords: FingerprintRecord[];
+  proximityCredentials: ProximityCredential[];
   accessEvents: AccessEvent[];
   unlockCommands: UnlockCommand[];
   cameras: CameraConfig[];
@@ -165,7 +167,10 @@ const devices: Device[] = [
       remoteUnlock: true,
       rfidEnrollment: true,
       fingerprintEnrollment: true,
+      proximityEnrollment: true,
     },
+    proximityRssiThreshold: -62,
+    proximityCooldownMs: 30000,
     ipAddress: '192.168.1.42',
     isDemo: true,
     createdAt: ago(210 * DAY),
@@ -193,6 +198,7 @@ const devices: Device[] = [
       remoteUnlock: false,
       rfidEnrollment: false,
       fingerprintEnrollment: false,
+      proximityEnrollment: false,
     },
     ipAddress: null,
     isDemo: true,
@@ -351,6 +357,33 @@ const rfidCards: RfidCard[] = [
     role: 'unknown',
     entranceId: 'ent-main',
     registeredAt: ago(3 * DAY),
+    enabled: false,
+    source: 'demo',
+  },
+];
+
+const proximityCredentials: ProximityCredential[] = [
+  {
+    proximityId: 'prox-1',
+    bleAddress: 'AA:BB:CC:DD:EE:01',
+    label: 'Dad Phone',
+    assignedUserId: 'u-dad',
+    assignedName: 'Karim Haddad',
+    role: 'parent',
+    entranceId: 'ent-main',
+    registeredAt: ago(120 * DAY),
+    enabled: true,
+    source: 'demo',
+  },
+  {
+    proximityId: 'prox-2',
+    bleAddress: 'AA:BB:CC:DD:EE:02',
+    label: 'Tenant One Phone',
+    assignedUserId: 'u-tenant-1',
+    assignedName: 'Nadia Salem',
+    role: 'tenant',
+    entranceId: 'ent-main',
+    registeredAt: ago(40 * DAY),
     enabled: false,
     source: 'demo',
   },
@@ -630,6 +663,7 @@ export function createDemoDatabase(): DemoDatabase {
     tenants,
     rfidCards,
     fingerprintRecords,
+    proximityCredentials,
     accessEvents: accessEvents.map((e) => ({ ...e })),
     unlockCommands,
     cameras,

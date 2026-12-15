@@ -5,6 +5,7 @@ import { Logo } from './components/Icon';
 import { can, ROLE_LABELS, type Permission } from './lib/permissions';
 import { AppProvider, useAuth } from './state/AppProvider';
 import { ToastProvider } from './components/ui';
+import { isStandaloneLaunch, loadInviteLaunchToken } from './lib/pwaLaunch';
 import { Login } from './pages/Login';
 import { Dashboard } from './pages/Dashboard';
 import { RemoteAccess } from './pages/RemoteAccess';
@@ -13,10 +14,12 @@ import { AccessEvents } from './pages/AccessEvents';
 import { Devices } from './pages/Devices';
 import { Fingerprints } from './pages/Fingerprints';
 import { RfidCards } from './pages/RfidCards';
+import { Proximity } from './pages/Proximity';
 import { Tenants } from './pages/Tenants';
 import { Invitations } from './pages/Invitations';
 import { InviteAccept } from './pages/InviteAccept';
 import { TenantLinkAccess } from './pages/TenantLinkAccess';
+import { ProximityPairing } from './pages/ProximityPairing';
 import { Settings } from './pages/Settings';
 
 export function App() {
@@ -28,6 +31,7 @@ export function App() {
             <Route path="/login" element={<Login />} />
             <Route path="/invite/help" element={<InviteAccept />} />
             <Route path="/invite/:token" element={<TenantLinkAccess />} />
+            <Route path="/pair/:token" element={<ProximityPairing />} />
             <Route element={<RequireAuth />}>
               <Route element={<AppShell />}>
                 <Route index element={<Dashboard />} />
@@ -73,6 +77,14 @@ export function App() {
                   }
                 />
                 <Route
+                  path="proximity"
+                  element={
+                    <RequirePermission permission="credentials.manage">
+                      <Proximity />
+                    </RequirePermission>
+                  }
+                />
+                <Route
                   path="tenants"
                   element={
                     <RequirePermission permission="tenants.manage">
@@ -106,6 +118,11 @@ function RequireAuth() {
   if (!ready) return <Splash />;
   if (profilePending) return <PendingApproval />;
   if (!user) {
+    // An installed app opened from a shareable link at `/` reopens that link.
+    if (location.pathname === '/' && isStandaloneLaunch()) {
+      const token = loadInviteLaunchToken();
+      if (token) return <Navigate to={`/invite/${encodeURIComponent(token)}`} replace />;
+    }
     return <Navigate to="/login" replace state={{ from: `${location.pathname}${location.search}` }} />;
   }
   return <Outlet />;

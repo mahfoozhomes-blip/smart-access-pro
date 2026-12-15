@@ -34,6 +34,21 @@ function validId(value: unknown): value is string {
   return typeof value === "string" && /^[a-zA-Z0-9_-]{3,80}$/.test(value);
 }
 
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function sha256(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return toHex(new Uint8Array(digest));
+}
+
+function randomToken(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
   if (req.method !== "POST") return reply({ error: "POST required" }, 405);
@@ -77,24 +92,54 @@ Deno.serve(async (req: Request) => {
     const deviceId = body.deviceId;
     const kind = body.kind;
     const action = body.action === "delete" || body.action === "clear" ||
-        body.action === "cancel"
+        body.action === "cancel" ||
+        body.action === "create-proximity-link" ||
+        body.action === "proximity-link-status" ||
+        body.action === "cancel-proximity-link"
       ? body.action
       : "enroll";
     const label = typeof body.label === "string" ? body.label.trim().slice(0, 80) : "";
     const uid = typeof body.uid === "string"
       ? body.uid.trim().toUpperCase().replace(/[^0-9A-F]/g, "").slice(0, 40)
       : "";
+    const bleAddress = typeof body.bleAddress === "string"
+      ? body.bleAddress.trim().toUpperCase().slice(0, 64)
+      : "";
     const sensorTemplateId = Number(body.sensorTemplateId);
+    const assignedUserId = typeof body.assignedUserId === "string"
+      ? body.assignedUserId.trim().slice(0, 80)
+      : "";
+    const assignedName = typeof body.assignedName === "string"
+      ? body.assignedName.trim().slice(0, 120)
+      : "";
+    const rawRole = typeof body.role === "string" ? body.role.trim().toLowerCase() : "";
+    const requestedRole = ["owner", "parent", "tenant", "guest"].includes(rawRole)
+      ? rawRole
+      : "tenant";
 
     // A cancel names an existing command instead of a device and a credential
-    // kind, so the new-command checks below do not apply to it.
-    if (action !== "cancel") {
+    // kind, so the new-command checks below do not apply to it. Link status and
+    // cancellation name a link ID instead of a device.
+    if (action !== "cancel" && action !== "proximity-link-status" && action !== "cancel-proximity-link") {
       if (!validId(deviceId)) return reply({ error: "Invalid device ID" }, 400);
-      if (kind !== "rfid" && kind !== "fingerprint") {
-        return reply({ error: "Credential kind must be rfid or fingerprint" }, 400);
+      if (kind !== "rfid" && kind !== "fingerprint" && kind !== "proximity") {
+        return reply({ error: "Credential kind must be rfid, fingerprint or proximity" }, 400);
       }
-      if (action === "enroll" && !label) {
+      if (
+        action === "delete" &&
+        kind === "proximity" &&
+        !/^[A-Za-z0-9:_-]{4,64}$/.test(bleAddress)
+      ) {
+        return reply({ error: "A valid Bluetooth identifier is required" }, 400);
+      }
+      if ((action === "enroll" || action === "create-proximity-link") && !label) {
         return reply({ error: "Enrollment label is required" }, 400);
+      }
+      if (action === "create-proximity-link" && kind !== "proximity") {
+        return reply({ error: "Pairing links are only available for Bluetooth proximity" }, 400);
+      }
+      if (action === "create-proximity-link" && !validId(assignedUserId)) {
+        return reply({ error: "Select the user who owns this phone" }, 400);
       }
       if (action === "delete" && kind === "rfid" && !/^[0-9A-F]{4,40}$/.test(uid)) {
         return reply({ error: "A valid RFID UID is required" }, 400);
@@ -162,6 +207,105 @@ Deno.serve(async (req: Request) => {
 
     if (role !== "owner" && !extras.includes("credentials.manage")) {
       return reply({ error: "Credential management permission denied" }, 403);
+    }
+
+    // One-time pairing link management. The link is opened by a tenant without
+    // a portal login, so the link page calls the public proximity-pairing
+    // function instead of this authenticated endpoint.
+    if (action === "proximity-link-status" || action === "cancel-proximity-link") {
+      const linkId = typeof body.linkId === "string" ? body.linkId.trim() : "";
+      if (!/^plink_[A-Za-z0-9_]{8,70}$/.test(linkId) && !validId(linkId)) {
+        return reply({ error: "A valid pairing link ID is required" }, 400);
+      }
+      const { data: linkRow, error: linkError } = await admin
+        .from("app_records")
+        .select("payload,owner_uid")
+        .eq("collection_name", "proximityEnrollLinks")
+        .eq("record_id", linkId)
+        .maybeSingle();
+      if (linkError) {
+        console.error("Pairing link lookup failed:", linkError);
+        return reply({ error: "Could not read the pairing link" }, 500);
+      }
+      if (!linkRow) return reply({ error: "Pairing link not found" }, 404);
+      const linkPayload = (linkRow.payload ?? {}) as Record<string, unknown>;
+      if (linkRow.owner_uid !== authUser.id && role !== "owner") {
+        return reply({ error: "You cannot manage this pairing link" }, 403);
+      }
+
+      if (action === "cancel-proximity-link") {
+        if (linkPayload.status === "active") {
+          const cancelledAt = new Date().toISOString();
+          await admin
+            .from("app_records")
+            .update({
+              payload: { ...linkPayload, status: "cancelled", cancelledAt },
+              updated_at: cancelledAt,
+            })
+            .eq("collection_name", "proximityEnrollLinks")
+            .eq("record_id", linkId);
+          const commandId = typeof linkPayload.commandId === "string" ? linkPayload.commandId : "";
+          if (commandId) {
+            const { data: commandRow } = await admin
+              .from("app_records")
+              .select("payload")
+              .eq("collection_name", "enrollmentCommands")
+              .eq("record_id", commandId)
+              .maybeSingle();
+            const command = (commandRow?.payload ?? null) as Record<string, unknown> | null;
+            if (command && command.status === "pending") {
+              await admin
+                .from("app_records")
+                .update({
+                  payload: {
+                    ...command,
+                    status: "cancelled",
+                    result: "cancelled",
+                    errorCode: "cancelled-by-owner",
+                  },
+                  updated_at: cancelledAt,
+                })
+                .eq("collection_name", "enrollmentCommands")
+                .eq("record_id", commandId)
+                .filter("payload->>status", "eq", "pending");
+            }
+          }
+        }
+        return reply({ success: true, linkId, status: "cancelled" });
+      }
+
+      let linkStatus = String(linkPayload.status ?? "");
+      const linkExpiry = Date.parse(String(linkPayload.expiresAt ?? ""));
+      if (linkStatus === "active" && (!Number.isFinite(linkExpiry) || linkExpiry <= Date.now())) {
+        linkStatus = "expired";
+      }
+      let commandStatus: string | null = null;
+      const linkCommandId = typeof linkPayload.commandId === "string" ? linkPayload.commandId : "";
+      if (linkCommandId) {
+        const { data: commandRow } = await admin
+          .from("app_records")
+          .select("payload")
+          .eq("collection_name", "enrollmentCommands")
+          .eq("record_id", linkCommandId)
+          .maybeSingle();
+        const command = (commandRow?.payload ?? null) as Record<string, unknown> | null;
+        if (command) commandStatus = String(command.status ?? "");
+      }
+      return reply({
+        success: true,
+        link: {
+          linkId,
+          status: linkStatus,
+          commandStatus,
+          consumed: linkStatus === "consumed",
+          expiresAt: String(linkPayload.expiresAt ?? ""),
+          assignedName: String(linkPayload.assignedName ?? ""),
+          label: String(linkPayload.label ?? ""),
+          bleAddress: typeof linkPayload.bleAddress === "string" ? linkPayload.bleAddress : null,
+          proximityId: typeof linkPayload.proximityId === "string" ? linkPayload.proximityId : null,
+          consumedAt: typeof linkPayload.consumedAt === "string" ? linkPayload.consumedAt : null,
+        },
+      });
     }
 
     // Closing the enrollment dialog must not leave the controller waiting for a
@@ -281,9 +425,18 @@ Deno.serve(async (req: Request) => {
     }
 
     const capabilities = (device.capabilities ?? {}) as Record<string, unknown>;
-    const capability = kind === "rfid" ? "rfidEnrollment" : "fingerprintEnrollment";
+    const capability = kind === "rfid"
+      ? "rfidEnrollment"
+      : kind === "fingerprint"
+        ? "fingerprintEnrollment"
+        : "proximityEnrollment";
 
-    if (capabilities[capability] !== true) {
+    // Proximity is part of the current firmware; an older device record may
+    // not list the capability yet. Only an explicit false disables it.
+    const capabilityOk = kind === "proximity"
+      ? capabilities[capability] !== false
+      : capabilities[capability] === true;
+    if (!capabilityOk) {
       return reply({ error: `Controller does not report ${kind} enrollment capability` }, 409);
     }
 
@@ -341,15 +494,83 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    if (action === "create-proximity-link") {
+      const linkNow = new Date();
+      const { count: recentLinks, error: linkCountError } = await admin
+        .from("app_records")
+        .select("record_id", { count: "exact", head: true })
+        .eq("collection_name", "proximityEnrollLinks")
+        .eq("owner_uid", authUser.id)
+        .gte("updated_at", new Date(cutoff).toISOString());
+      if (linkCountError) {
+        console.error("Pairing link rate-limit check failed:", linkCountError);
+        return reply({ error: "Could not verify the pairing link limit" }, 500);
+      }
+      if ((recentLinks ?? 0) >= 10) {
+        return reply({ error: "Too many pairing links. Wait a minute and try again." }, 429);
+      }
+
+      const token = randomToken(crypto.getRandomValues(new Uint8Array(32)));
+      const tokenHash = await sha256(token);
+      const pairingCode = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
+      const linkId = `plink_${crypto.randomUUID().replaceAll("-", "").toUpperCase()}`;
+      const expiresAt = new Date(linkNow.getTime() + 15 * 60_000);
+      const linkPayload = {
+        linkId,
+        tokenHash,
+        deviceId,
+        entranceId,
+        ownerUid: authUser.id,
+        ownerName: profile.display_name || profile.full_name || authUser.email || "User",
+        assignedUserId,
+        assignedName: assignedName || label,
+        role: requestedRole,
+        label,
+        pairingCode,
+        status: "active",
+        createdAt: linkNow.toISOString(),
+        expiresAt: expiresAt.toISOString(),
+        commandId: null,
+        commandExpiresAt: null,
+        consumedAt: null,
+        bleAddress: null,
+        proximityId: null,
+        isDemo: false,
+      };
+      const { error: linkInsertError } = await admin.from("app_records").insert({
+        collection_name: "proximityEnrollLinks",
+        record_id: linkId,
+        owner_uid: authUser.id,
+        entrance_id: entranceId,
+        payload: linkPayload,
+        updated_at: linkNow.toISOString(),
+      });
+      if (linkInsertError) {
+        console.error("Pairing link insert failed:", linkInsertError);
+        return reply({ error: "Could not create the pairing link" }, 500);
+      }
+      return reply({
+        success: true,
+        linkId,
+        token,
+        deviceId,
+        kind: "proximity",
+        expiresAt: expiresAt.toISOString(),
+      });
+    }
+
     const now = new Date();
-    const expiresAt = new Date(now.getTime() + 120000);
+    // Pairing mode on the controller lasts 60 seconds; keep the command valid
+    // just long enough to receive the acknowledgement.
+    const ttlMs = kind === "proximity" && action === "enroll" ? 65000 : 120000;
+    const expiresAt = new Date(now.getTime() + ttlMs);
     const commandId = `cmd_${crypto.randomUUID().replaceAll("-", "").toUpperCase()}`;
 
     const commandType = action === "enroll"
-      ? (kind === "rfid" ? "enroll-rfid" : "enroll-fingerprint")
+      ? (kind === "rfid" ? "enroll-rfid" : kind === "fingerprint" ? "enroll-fingerprint" : "enroll-proximity")
       : action === "delete"
-        ? (kind === "rfid" ? "delete-rfid" : "delete-fingerprint")
-        : (kind === "rfid" ? "clear-rfid" : "clear-fingerprint");
+        ? (kind === "rfid" ? "delete-rfid" : kind === "fingerprint" ? "delete-fingerprint" : "delete-proximity")
+        : (kind === "rfid" ? "clear-rfid" : kind === "fingerprint" ? "clear-fingerprint" : "clear-proximity");
 
     const command = {
       commandId,
@@ -370,6 +591,7 @@ Deno.serve(async (req: Request) => {
       result: null,
       errorCode: null,
       uid: action === "delete" && kind === "rfid" ? uid : null,
+      bleAddress: action === "delete" && kind === "proximity" ? bleAddress : null,
       sensorTemplateId: action === "delete" && kind === "fingerprint" ? sensorTemplateId : null,
       isDemo: false,
     };

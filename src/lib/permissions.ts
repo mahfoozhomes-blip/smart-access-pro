@@ -58,7 +58,7 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
 export const PERMISSION_LABELS: Record<Permission, string> = {
   'users.manage': 'Manage users',
   'devices.manage': 'Manage devices',
-  'credentials.manage': 'Manage RFID & fingerprints',
+  'credentials.manage': 'Manage RFID, fingerprints & proximity',
   'tenants.manage': 'Manage tenants',
   'cameras.manage': 'Manage cameras',
   'cameras.view': 'View cameras',
@@ -191,6 +191,7 @@ export const NAV_ITEMS: NavItem[] = [
   { to: '/devices', label: 'Devices', icon: 'chip', section: 'admin', permission: 'devices.manage' },
   { to: '/fingerprints', label: 'Fingerprints', icon: 'fingerprint', section: 'admin', permission: 'credentials.manage' },
   { to: '/rfid', label: 'RFID Cards', icon: 'card', section: 'admin', permission: 'credentials.manage' },
+  { to: '/proximity', label: 'Proximity', icon: 'wifi', section: 'admin', permission: 'credentials.manage' },
   { to: '/tenants', label: 'Tenants', icon: 'users', section: 'admin', permission: 'tenants.manage' },
   { to: '/invitations', label: 'Invitations', icon: 'whatsapp', section: 'admin', permission: 'invitations.manage' },
   { to: '/settings', label: 'Settings', icon: 'settings', section: 'system' },

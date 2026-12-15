@@ -182,9 +182,15 @@ function normalizeCredentialUid(value: unknown): string {
   return uid.length >= 4 && uid.length <= 20 && uid.length % 2 === 0 ? uid : "";
 }
 
+// BLE identifiers can be a MAC address, an identity address or an IRK handle.
+// Keep the same form on the controller and the website so they compare equal.
+function normalizeBleId(value: unknown): string {
+  return String(value ?? "").toUpperCase().replace(/[^0-9A-Z]/g, "").slice(0, 64);
+}
+
 type ParsedAccessEvent = {
   eventId: string;
-  credentialType: "rfid" | "fingerprint" | "exit";
+  credentialType: "rfid" | "fingerprint" | "proximity" | "exit";
   credentialReference: string;
   result: "granted" | "denied";
   timestamp: string;
@@ -270,13 +276,15 @@ function readAccessEvents(value: unknown, deviceId: string): ParsedAccessEvent[]
     const rawType = String(
       raw.credentialType ?? raw.trigger ?? raw.type ?? raw.kind ?? raw.event ?? raw.method ?? "",
     ).trim().toLowerCase();
-    const credentialType: "rfid" | "fingerprint" | "exit" | null = rawType === "rfid"
+    const credentialType: "rfid" | "fingerprint" | "proximity" | "exit" | null = rawType === "rfid"
       ? "rfid"
       : rawType === "fingerprint" || rawType === "finger"
         ? "fingerprint"
-        : EXIT_TYPE_NAMES.has(rawType) || EXIT_KEY.test(rawType)
-          ? "exit"
-          : null;
+        : rawType === "proximity" || rawType === "ble" || rawType === "bluetooth"
+          ? "proximity"
+          : EXIT_TYPE_NAMES.has(rawType) || EXIT_KEY.test(rawType)
+            ? "exit"
+            : null;
     if (!credentialType) continue;
 
     const parsed = Date.parse(String(raw.timestamp ?? raw.occurredAt ?? raw.time ?? raw.at ?? ""));
@@ -299,8 +307,15 @@ function readAccessEvents(value: unknown, deviceId: string): ParsedAccessEvent[]
 
     const credentialReference = credentialType === "exit"
       ? "gpio-3"
-      : String(raw.credentialReference ?? raw.uid ?? raw.cardUid ?? raw.sensorTemplateId ?? "unknown")
-        .slice(0, 40);
+      : String(
+        raw.credentialReference ??
+          raw.uid ??
+          raw.cardUid ??
+          raw.sensorTemplateId ??
+          raw.bleAddress ??
+          raw.address ??
+          "unknown"
+      ).slice(0, 40);
 
     events.push({ eventId, credentialType, credentialReference, result, timestamp });
   }
@@ -1118,14 +1133,18 @@ Deno.serve(async (req: Request) => {
           const isFingerprintCommand = commandType === "enroll-fingerprint" ||
             commandType === "delete-fingerprint" ||
             commandType === "clear-fingerprint";
-          if (!isRfidCommand && !isFingerprintCommand) continue;
+          const isProximityCommand = commandType === "enroll-proximity" ||
+            commandType === "delete-proximity" ||
+            commandType === "clear-proximity";
+          if (!isRfidCommand && !isFingerprintCommand && !isProximityCommand) continue;
 
-          const kind = isRfidCommand ? "rfid" : "fingerprint";
+          const kind = isRfidCommand ? "rfid" : isFingerprintCommand ? "fingerprint" : "proximity";
           if (pending.kind && pending.kind !== kind) continue;
 
           if (
             (kind === "rfid" && capabilities.rfidEnrollment !== true) ||
-            (kind === "fingerprint" && capabilities.fingerprintEnrollment !== true)
+            (kind === "fingerprint" && capabilities.fingerprintEnrollment !== true) ||
+            (kind === "proximity" && capabilities.proximityEnrollment === false)
           ) continue;
 
           const nonce = crypto.randomUUID();
@@ -1160,9 +1179,11 @@ Deno.serve(async (req: Request) => {
             kind,
             label: pending.label,
             uid: typeof pending.uid === "string" ? pending.uid : null,
+            bleAddress: typeof pending.bleAddress === "string" ? pending.bleAddress : null,
             sensorTemplateId: Number.isInteger(requestedTemplateId) && requestedTemplateId > 0
               ? requestedTemplateId
               : null,
+            pairingCode: typeof pending.pairingCode === "string" ? pending.pairingCode : null,
             deliveryNonce: nonce,
             expiresAt: pending.expiresAt,
             expiresAtMs: expiry,
@@ -1226,6 +1247,9 @@ Deno.serve(async (req: Request) => {
     // assigned instead of a generic UID or sensor slot.
     const cardLabels = new Map<string, string>();
     const fingerprintLabels = new Map<number, string>();
+    const proximityLabels = new Map<string, string>();
+    const activeProximityIds = new Set<string>();
+    const disabledProximityIds = new Set<string>();
     // Credentials the backend knows are revoked: switched off, suspended by an
     // access revoke, permanently deleted, or attached to a revoked person. The
     // controller reports every refusal as a plain denial, so this is what lets
@@ -1254,7 +1278,7 @@ Deno.serve(async (req: Request) => {
             .maybeSingle(),
         );
 
-        const [entranceResult, cardResult, fingerprintResult] = await Promise.all([
+        const [entranceResult, cardResult, fingerprintResult, proximityResult] = await Promise.all([
           entranceLookup,
           admin
             .from("app_records")
@@ -1265,6 +1289,11 @@ Deno.serve(async (req: Request) => {
             .from("app_records")
             .select("record_id,payload,updated_at")
             .eq("collection_name", "fingerprintRecords")
+            .eq("owner_uid", ownerUid),
+          admin
+            .from("app_records")
+            .select("record_id,payload,updated_at")
+            .eq("collection_name", "proximityCredentials")
             .eq("owner_uid", ownerUid),
         ]);
 
@@ -1298,12 +1327,16 @@ Deno.serve(async (req: Request) => {
           ? inventory.fingerprints.filter((slot) => !tombstones.fingerprints.has(slot))
           : [];
 
-        if (cardResult.error || fingerprintResult.error) {
+        if (cardResult.error || fingerprintResult.error || proximityResult.error) {
           // Never send an empty policy after a read failure: the controller would
           // clear its offline deny-list and re-enable credentials an admin blocked.
-          console.error("Credential policy read failed:", cardResult.error ?? fingerprintResult.error);
+          console.error(
+            "Credential policy read failed:",
+            cardResult.error ?? fingerprintResult.error ?? proximityResult.error,
+          );
           throw new Error("Credential policy lookup failed");
         }
+        const proximityRows = (proximityResult.data ?? []) as CredentialRow[];
 
         type CredentialRow = {
           record_id: string;
@@ -1637,7 +1670,7 @@ Deno.serve(async (req: Request) => {
           !payload.entranceId || payload.entranceId === entranceId;
 
         const assignedIds = [...new Set(
-          [...finalFingerprintRows, ...finalCardRows]
+          [...finalFingerprintRows, ...finalCardRows, ...proximityRows]
             .map((row) => String(((row.payload ?? {}) as Record<string, unknown>).assignedUserId ?? ''))
             .filter((value) => value.length > 0),
         )];
@@ -1805,6 +1838,27 @@ Deno.serve(async (req: Request) => {
           activeCardUids.add(uid);
         }
 
+        // Bluetooth proximity: only rows that are enabled and belong to an active
+        // person are sent to the controller. Revoked, disabled and unregistered
+        // phones are simply absent from activeProximity, so the controller ignores
+        // them while scanning.
+        for (const row of proximityRows) {
+          const payload = (row.payload ?? {}) as Record<string, unknown>;
+          if (!entranceMatches(payload)) continue;
+          const id = normalizeBleId(payload.bleAddress ?? payload.bleId ?? payload.irk);
+          if (!id) continue;
+          const label = credentialDisplayName(payload, /^Bluetooth\b/i);
+          if (label) proximityLabels.set(id, label);
+          const assignedUserId = String(payload.assignedUserId ?? '');
+          const assigneeRevoked = Boolean(assignedUserId) && !activeSubjectIds.has(assignedUserId);
+          if (assigneeRevoked || payload.enabled === false) {
+            disabledProximityIds.add(id);
+            continue;
+          }
+          activeProximityIds.add(id);
+        }
+        for (const id of disabledProximityIds) activeProximityIds.delete(id);
+
         // A permanently deleted card must be refused by the controller even when
         // its local allow-list still holds the UID (for example because a delete
         // command was lost). The deny-list is authoritative on the device, but a
@@ -1921,6 +1975,9 @@ Deno.serve(async (req: Request) => {
         revokedFingerprintSlots.clear();
         tombstonedCardUids.clear();
         tombstonedFingerprintSlots.clear();
+        proximityLabels.clear();
+        activeProximityIds.clear();
+        disabledProximityIds.clear();
       }
     }
 
@@ -2014,8 +2071,11 @@ Deno.serve(async (req: Request) => {
                 : event.credentialType === "rfid"
                   ? (cardLabels.get(normalizeCredentialUid(event.credentialReference)) ??
                     `Card ${event.credentialReference}`)
-                  : (fingerprintLabels.get(Number(event.credentialReference)) ??
-                    `Fingerprint ${event.credentialReference}`),
+                  : event.credentialType === "proximity"
+                    ? (proximityLabels.get(normalizeBleId(event.credentialReference)) ??
+                      `Bluetooth ${event.credentialReference}`)
+                    : (fingerprintLabels.get(Number(event.credentialReference)) ??
+                      `Fingerprint ${event.credentialReference}`),
               credentialType: event.credentialType,
               credentialReference: event.credentialReference,
               eventType: "access",
@@ -2078,9 +2138,13 @@ Deno.serve(async (req: Request) => {
         "delete-fingerprint",
         "clear-rfid",
         "clear-fingerprint",
+        "enroll-proximity",
+        "delete-proximity",
+        "clear-proximity",
       ]);
       const isEnrollment = commandType === "enroll-rfid" ||
-        commandType === "enroll-fingerprint";
+        commandType === "enroll-fingerprint" ||
+        commandType === "enroll-proximity";
       const isCredentialCommand = credentialCommandTypes.has(commandType);
 
       const collection = isCredentialCommand ? "enrollmentCommands" : "unlockCommands";
@@ -2118,6 +2182,12 @@ Deno.serve(async (req: Request) => {
           const uid = typeof a.uid === "string"
             ? a.uid.trim().toUpperCase().slice(0, 40)
             : "";
+          const bleAddress = typeof a.bleAddress === "string"
+            ? a.bleAddress.trim().toUpperCase().slice(0, 64)
+            : "";
+          const irk = typeof a.irk === "string"
+            ? a.irk.trim().toUpperCase().slice(0, 128)
+            : "";
 
           const templateId = Number(a.sensorTemplateId);
           const validTemplateId = Number.isInteger(templateId) &&
@@ -2128,7 +2198,8 @@ Deno.serve(async (req: Request) => {
             result === "success" &&
             (
               (commandType === "enroll-rfid" && !/^[0-9A-F ]{4,40}$/.test(uid)) ||
-              (commandType === "enroll-fingerprint" && !validTemplateId)
+              (commandType === "enroll-fingerprint" && !validTemplateId) ||
+              (commandType === "enroll-proximity" && !/^[A-Za-z0-9:_-]{4,64}$/.test(bleAddress))
             )
           ) {
             return reply({ error: "Enrollment acknowledgement is missing a valid credential ID" }, 400);
@@ -2152,6 +2223,10 @@ Deno.serve(async (req: Request) => {
             if (commandType === "enroll-rfid") updatedCommand.uid = uid;
             if (commandType === "enroll-fingerprint") {
               updatedCommand.sensorTemplateId = templateId;
+            }
+            if (commandType === "enroll-proximity") {
+              updatedCommand.bleAddress = bleAddress;
+              if (irk) updatedCommand.irk = irk;
             }
           } else if (!isCredentialCommand) {
             updatedCommand.relayMs = Number.isFinite(relayMs)
@@ -2237,6 +2312,18 @@ Deno.serve(async (req: Request) => {
       // its auto-relock countdown. It rides on every beat, so turning it off in
       // the website re-locks the door within one heartbeat.
       partyMode: updatedDevice.partyMode === true,
+      proximityRssiThreshold: (() => {
+        const configured = Number(updatedDevice.proximityRssiThreshold ?? -62);
+        return Number.isFinite(configured)
+          ? Math.min(-30, Math.max(-90, Math.round(configured)))
+          : -62;
+      })(),
+      proximityCooldownMs: (() => {
+        const configured = Number(updatedDevice.proximityCooldownMs ?? 30000);
+        return Number.isFinite(configured)
+          ? Math.min(300000, Math.max(5000, Math.round(configured)))
+          : 30000;
+      })(),
       acknowledgementAccepted,
       // Version marker plus the number of access rows committed by this beat.
       // A manual probe can confirm which edge build answered and whether an
@@ -2256,6 +2343,8 @@ Deno.serve(async (req: Request) => {
             // it a card created in the website was read (and logged) but denied
             // because the firmware only accepts cards in its NVS list.
             allowedCards: allowedCards.join(","),
+            activeProximity: [...activeProximityIds].join(","),
+            disabledProximity: [...disabledProximityIds].join(","),
           },
         }
         : {}),

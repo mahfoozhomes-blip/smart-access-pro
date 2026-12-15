@@ -17,6 +17,13 @@
 #include <stdlib.h>
 #include <SinricPro.h>
 #include <SinricProSwitch.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLESecurity.h>
+#include <BLEUtils.h>
+#include <BLEAdvertising.h>
+#include <BLEScan.h>
+#include <BLEAdvertisedDevice.h>
 
 // =====================================================
 // PRIVATE CREDENTIALS - FILL THESE VALUES ON YOUR PC
@@ -89,6 +96,25 @@ const char wifiPassword[] = "1111111111";
 #define FP_FIRST_TIMEOUT_MS 30000UL
 #define FP_REMOVE_TIMEOUT_MS 25000UL
 #define FP_SECOND_TIMEOUT_MS 30000UL
+
+// =====================================================
+// BLE PROXIMITY AUTO-UNLOCK (configurable)
+// =====================================================
+// Average RSSI at or above this value triggers the unlock. About -60 to -65 dBm
+// is roughly 1 metre. A stronger signal is a higher (less negative) number.
+// The website can override these per controller on the Devices page.
+#ifndef PROXIMITY_RSSI_THRESHOLD
+#define PROXIMITY_RSSI_THRESHOLD -62
+#endif
+#ifndef PROXIMITY_COOLDOWN_MS
+#define PROXIMITY_COOLDOWN_MS 30000UL
+#endif
+#define PROXIMITY_PAIR_WINDOW_MS 60000UL
+#define PROXIMITY_SCAN_WINDOW_MS 600UL
+#define PROXIMITY_SCAN_REST_MS 150UL
+#define PROXIMITY_RSSI_SAMPLES 4
+#define PROXIMITY_MAX_TRACKED 12
+#define PROXIMITY_FORGET_MS 4000UL
 
 #define EV_NONE 0
 #define EV_UP 1
@@ -192,9 +218,29 @@ bool standbyWifiShown = false;
 // countdown is suspended. The flag arrives on every heartbeat.
 bool partyMode = false;
 
+// Bluetooth proximity state shared by the BLE task and the main loop. Strings
+// and flags that cross tasks are protected by proximityMutex.
+SemaphoreHandle_t proximityMutex = nullptr;
+String activeProximityIds = "";
+int proximityRssiThreshold = PROXIMITY_RSSI_THRESHOLD;
+unsigned long proximityCooldownMs = PROXIMITY_COOLDOWN_MS;
+unsigned long proximityCooldownUntil = 0;
+bool proximityUnlockPending = false;
+String proximityUnlockId = "";
+BLEServer *proximityBleServer = nullptr;
+BLEAdvertising *proximityAdvertising = nullptr;
+bool proximityBleReady = false;
+bool proximityPairingActive = false;
+bool proximityPairDetected = false;
+String proximityPairAddress = "";
+String proximityPairIrk = "";
+String proximityPeerAddress = "";
+String proximityPairCode = "";
+BLECharacteristic *proximityCharacteristic = nullptr;
+
 // Pending device acknowledgement. Kept in RAM; if power is lost before ACK,
 // the server-side command expires safely and is never replayed to the relay.
-enum RemoteEnrollPhase { RE_IDLE, RE_RFID, RE_FP_FIRST, RE_FP_REMOVE, RE_FP_SECOND };
+enum RemoteEnrollPhase { RE_IDLE, RE_RFID, RE_FP_FIRST, RE_FP_REMOVE, RE_FP_SECOND, RE_PROXIMITY };
 
 struct PendingRemoteAck {
   bool active = false;
@@ -207,6 +253,8 @@ struct PendingRemoteAck {
   int sensorTemplateId = 0;
   uint32_t relayMs = 0;
   uint64_t expiresAtMs = 0;
+  String bleAddress;
+  String irk;
 };
 PendingRemoteAck pendingRemoteAck;
 
@@ -303,11 +351,15 @@ String accessEventsJson() {
 // handler above uses them.
 void startRemoteEnrollment(const String &commandId, const String &nonce,
                            const String &commandType, const String &label,
-                           uint64_t expiresAtMs);
+                           uint64_t expiresAtMs, const String &pairingCode = "");
 void serviceRemoteEnrollment();
 void failRemoteEnrollment(const String &errorCode);
 void cancelRemoteEnrollment();
 void applyAccessPolicy(const String &responseBody);
+String normalizeBleId(const String &value);
+void startProximityPairingMode(const String &pairCode = "");
+void stopProximityPairingMode();
+String proximityDisplayName(const String &id);
 String executeCredentialDelete(const String &commandType, const String &uid, int templateId);
 String cardsInventory();
 String fingerprintsInventory();
@@ -316,6 +368,7 @@ void removeFingerprintInventory(int id);
 String compactUid(const String &uid);
 bool cardDenied(const String &uid);
 void clearCardTombstone(const String &uid);
+String nameKey(const String &kind, const String &ref);
 
 // One shared release time for remote, RFID, fingerprint, exit and relay-page
 // unlocks. Updated from the heartbeat's unlockDurationMs and stored in NVS.
@@ -450,6 +503,23 @@ uint64_t jsonUint64Field(const String &json, const char *field) {
   return strtoull(json.substring(startAt, endAt).c_str(), nullptr, 10);
 }
 
+long jsonIntField(const String &json, const char *field) {
+  String marker = String("\"") + field + "\"";
+  int keyAt = json.indexOf(marker);
+  if (keyAt < 0) return 0;
+  int colonAt = json.indexOf(':', keyAt + marker.length());
+  if (colonAt < 0) return 0;
+  int startAt = colonAt + 1;
+  while (startAt < (int)json.length() && (json[startAt] == ' ' || json[startAt] == '\t')) startAt++;
+  bool negative = false;
+  if (startAt < (int)json.length() && json[startAt] == '-') { negative = true; startAt++; }
+  int endAt = startAt;
+  while (endAt < (int)json.length() && json[endAt] >= '0' && json[endAt] <= '9') endAt++;
+  if (endAt == startAt) return 0;
+  long value = strtol(json.substring(startAt, endAt).c_str(), nullptr, 10);
+  return negative ? -value : value;
+}
+
 String jsonObjectField(const String &json, const char *field) {
   String marker = String("\"") + field + "\"";
   int keyAt = json.indexOf(marker);
@@ -481,13 +551,16 @@ void clearPendingRemoteAck() {
   pendingRemoteAck.success = false;
   pendingRemoteAck.relayMs = 0;
   pendingRemoteAck.expiresAtMs = 0;
+  pendingRemoteAck.bleAddress = "";
+  pendingRemoteAck.irk = "";
 }
 
 void queueRemoteAck(const String &commandId, const String &nonce,
                     bool success, const String &errorCode,
                     uint32_t relayMs, uint64_t expiresAtMs,
                     const String &commandType = "remote-unlock",
-                    const String &uid = "", int sensorTemplateId = 0) {
+                    const String &uid = "", int sensorTemplateId = 0,
+                    const String &bleAddress = "", const String &irk = "") {
   pendingRemoteAck.active = true;
   pendingRemoteAck.commandId = commandId;
   pendingRemoteAck.deliveryNonce = nonce;
@@ -498,6 +571,8 @@ void queueRemoteAck(const String &commandId, const String &nonce,
   pendingRemoteAck.sensorTemplateId = sensorTemplateId;
   pendingRemoteAck.relayMs = relayMs;
   pendingRemoteAck.expiresAtMs = expiresAtMs;
+  pendingRemoteAck.bleAddress = bleAddress;
+  pendingRemoteAck.irk = irk;
   // Send the first ACK attempt on the next loop, not after the retry interval.
   // This matters when a short-lived unlock command was delivered near its TTL.
   heartbeatNow = true;
@@ -567,6 +642,27 @@ void applyHeartbeatCommandResponse(const String &responseBody) {
   // type or extra network round trip.
   applyPartyMode(responseBody.indexOf("\"partyMode\":true") >= 0);
 
+  // Proximity settings ride on every beat too, so a change on the Devices page
+  // reaches the scanner without a restart.
+  long nextRssi = jsonIntField(responseBody, "proximityRssiThreshold");
+  if (nextRssi <= -30 && nextRssi >= -90) {
+    int value = (int)nextRssi;
+    if (value != proximityRssiThreshold) {
+      proximityRssiThreshold = value;
+      if (prefsReady) prefs.putInt("proxRssi", value);
+      Serial.printf("PROXIMITY: RSSI threshold set to %d dBm\n", value);
+    }
+  }
+  uint64_t nextCooldown = jsonUint64Field(responseBody, "proximityCooldownMs");
+  if (nextCooldown >= 5000 && nextCooldown <= 300000) {
+    unsigned long value = (unsigned long)nextCooldown;
+    if (value != proximityCooldownMs) {
+      proximityCooldownMs = value;
+      if (prefsReady) prefs.putUInt("proxCool", value);
+      Serial.printf("PROXIMITY: cooldown set to %lu ms\n", value);
+    }
+  }
+
   // The website can cancel an enrollment it started. The next keepalive beat
   // then answers with this flag, and the controller leaves enrollment mode at
   // once instead of waiting for the 90 second fallback timeout.
@@ -598,6 +694,7 @@ void applyHeartbeatCommandResponse(const String &responseBody) {
   String commandDeviceId = jsonStringField(commandJson, "deviceId");
   String nonce = jsonStringField(commandJson, "deliveryNonce");
   String label = jsonStringField(commandJson, "label");
+  String pairingCode = jsonStringField(commandJson, "pairingCode");
   uint64_t expiresAtMs = jsonUint64Field(commandJson, "expiresAtMs");
   uint64_t nowMs = (uint64_t)time(nullptr) * 1000ULL;
   uint64_t durationValue = jsonUint64Field(commandJson, "unlockDurationMs");
@@ -605,14 +702,19 @@ void applyHeartbeatCommandResponse(const String &responseBody) {
   bool isRemoteUnlock = (commandType == "remote-unlock");
   bool isRfidEnroll = (commandType == "enroll-rfid");
   bool isFingerprintEnroll = (commandType == "enroll-fingerprint");
+  bool isProximityEnroll = (commandType == "enroll-proximity");
   bool isRfidDelete = (commandType == "delete-rfid");
   bool isFingerprintDelete = (commandType == "delete-fingerprint");
+  bool isProximityDelete = (commandType == "delete-proximity");
   bool isRfidClear = (commandType == "clear-rfid");
   bool isFingerprintClear = (commandType == "clear-fingerprint");
+  bool isProximityClear = (commandType == "clear-proximity");
   bool isCredentialDelete = isRfidDelete || isFingerprintDelete ||
-                            isRfidClear || isFingerprintClear;
+                            isProximityDelete || isRfidClear ||
+                            isFingerprintClear || isProximityClear;
 
-  if (!isRemoteUnlock && !isRfidEnroll && !isFingerprintEnroll && !isCredentialDelete) {
+  if (!isRemoteUnlock && !isRfidEnroll && !isFingerprintEnroll &&
+      !isProximityEnroll && !isCredentialDelete) {
     Serial.println("REMOTE: ignored unsupported command type.");
     return;
   }
@@ -684,6 +786,9 @@ void applyHeartbeatCommandResponse(const String &responseBody) {
   // credentials only and never touch the relay.
   if (isCredentialDelete) {
     String credentialUid = jsonStringField(commandJson, "uid");
+    if ((isProximityDelete || isProximityClear) && credentialUid.length() == 0) {
+      credentialUid = jsonStringField(commandJson, "bleAddress");
+    }
     int templateId = (int)jsonUint64Field(commandJson, "sensorTemplateId");
     String failure = executeCredentialDelete(commandType, credentialUid, templateId);
     if (failure.length() == 0) {
@@ -694,9 +799,12 @@ void applyHeartbeatCommandResponse(const String &responseBody) {
     return;
   }
 
-  // RFID / fingerprint enrollment. The relay is never touched here.
+  // RFID / fingerprint / Bluetooth proximity enrollment. The relay is never
+  // touched here.
   if (isRfidEnroll) {
     startRemoteEnrollment(commandId, nonce, "enroll-rfid", label, expiresAtMs);
+  } else if (isProximityEnroll) {
+    startRemoteEnrollment(commandId, nonce, "enroll-proximity", label, expiresAtMs, pairingCode);
   } else {
     startRemoteEnrollment(commandId, nonce, "enroll-fingerprint", label, expiresAtMs);
   }
@@ -738,6 +846,12 @@ String buildHeartbeatPayload() {
     }
     if (pendingRemoteAck.success && pendingRemoteAck.sensorTemplateId > 0) {
       payload += ",\"sensorTemplateId\":" + String(pendingRemoteAck.sensorTemplateId);
+    }
+    if (pendingRemoteAck.success && pendingRemoteAck.bleAddress.length() > 0) {
+      payload += ",\"bleAddress\":\"" + pendingRemoteAck.bleAddress + "\"";
+    }
+    if (pendingRemoteAck.success && pendingRemoteAck.irk.length() > 0) {
+      payload += ",\"irk\":\"" + pendingRemoteAck.irk + "\"";
     }
     payload += ",\"relayMs\":" + String(pendingRemoteAck.relayMs) + "}";
   } else if (remoteEnrollActive()) {
@@ -1359,6 +1473,35 @@ String compactUid(const String &uid) {
   return out;
 }
 
+// Same idea as compactUid for Bluetooth identifiers (MAC, identity address or
+// IRK handle). The website stores them in the same compact uppercase form.
+String normalizeBleId(const String &value) {
+  String out = "";
+  for (size_t i = 0; i < value.length(); i++) {
+    char c = value.charAt(i);
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+      if (c >= 'a' && c <= 'z') c = c - 'a' + 'A';
+      out += c;
+    }
+  }
+  if (out.length() > 64) out = out.substring(0, 64);
+  return out;
+}
+
+String normalizeBleIdCsv(const String &csv) {
+  String out = "";
+  int start = 0;
+  while (start < (int)csv.length()) {
+    int comma = csv.indexOf(',', start);
+    String token = normalizeBleId(comma < 0 ? csv.substring(start) : csv.substring(start, comma));
+    start = comma < 0 ? (int)csv.length() : comma + 1;
+    if (token.length() == 0) continue;
+    if (out.length() > 0) out += ",";
+    out += token;
+  }
+  return out;
+}
+
 // Normalises a whole CSV of UIDs with compactUid, so a policy entry written
 // with separators or lower case still matches a stored card and a fresh scan.
 String compactUidCsv(const String &csv) {
@@ -1506,6 +1649,14 @@ void applyAccessPolicy(const String &responseBody) {
   // NVS, so without this call an unrevoked card stayed missing from the local
   // list ("policy refused card missing from allow-list") until a restart.
   syncAllowedCards(compactUidCsv(jsonStringField(policy, "allowedCards")));
+
+  // Only active proximity phones are sent by the backend. Revoked and
+  // unregistered phones are absent, so the BLE scanner ignores them.
+  String proximityCsv = normalizeBleIdCsv(jsonStringField(policy, "activeProximity"));
+  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+  activeProximityIds = proximityCsv;
+  if (proximityMutex) xSemaphoreGive(proximityMutex);
+  if (prefsReady) prefs.putString("proxPeers", proximityCsv);
 }
 
 String cardsInventory() {
@@ -1569,6 +1720,20 @@ void clearAllCards() {
 // Deletes one credential or every credential of a type. Returns an empty string
 // on success, otherwise the error code reported to the website.
 String executeCredentialDelete(const String &commandType, const String &uid, int templateId) {
+  if (commandType == "delete-proximity" || commandType == "clear-proximity") {
+    // The heartbeat policy sync removes revoked/deleted phones from the active
+    // scanner list. Clear the cached name so a re-pair uses the new label.
+    if (commandType == "delete-proximity" && prefsReady) {
+      String key = nameKey("prox", uid);
+      prefs.remove(key.c_str());
+    }
+    heartbeatNow = true;
+    homeRestoreAt = millis() + 1500UL;
+    Serial.printf("REMOTE DELETE: proximity %s removed.\n", commandType.c_str());
+    draw4("PROXIMITY REMOVED", "Cloud delete", "", "Hold: MENU");
+    return "";
+  }
+
   if (commandType == "delete-rfid") {
     int index = cardIndexByUid(uid);
     // Not found is success: the website asked for the credential to be absent.
@@ -1639,7 +1804,9 @@ void serviceFingerprintInventory() {
 // The name an administrator gave a credential in the website arrives with the
 // enrollment command's label. It is kept in NVS so the OLED can show it later.
 String nameKey(const String &kind, const String &ref) {
-  String key = (kind == "rfid") ? ("nR" + compactUid(ref)) : ("nF" + ref);
+  String key = (kind == "rfid")
+    ? ("nR" + compactUid(ref))
+    : (kind == "prox" ? ("nP" + normalizeBleId(ref)) : ("nF" + ref));
   if (key.length() > 15) key = key.substring(0, 15);
   return key;
 }
@@ -1784,6 +1951,282 @@ void serviceExitSwitch() {
   granted("Exit Button");
 }
 
+// ---------------- BLE proximity pairing and scanning ----------------
+// A BLE server is used only during pairing mode. Outside that window the
+// controller scans in a dedicated FreeRTOS task pinned to core 0, so the main
+// camera / fingerprint / RFID loop on core 1 is never blocked.
+String formatBleAddress(const uint8_t *addr) {
+  char buffer[18];
+  snprintf(buffer, sizeof(buffer), "%02X:%02X:%02X:%02X:%02X:%02X",
+           addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+  return String(buffer);
+}
+
+void recordProximityPeer(const String &address) {
+  String formatted = address;
+  formatted.trim();
+  formatted.toUpperCase();
+  if (formatted.length() < 4) return;
+  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+  proximityPeerAddress = formatted;
+  if (proximityMutex) xSemaphoreGive(proximityMutex);
+}
+
+void recordProximityPair(const String &address) {
+  if (!proximityPairingActive) return;
+  String formatted = address;
+  formatted.trim();
+  formatted.toUpperCase();
+  if (formatted.length() < 4) return;
+  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+  proximityPairAddress = formatted;
+  proximityPairDetected = true;
+  if (proximityMutex) xSemaphoreGive(proximityMutex);
+  Serial.print("BLE: phone connected - ");
+  Serial.println(formatted);
+}
+
+class ProximityServerCallbacks : public BLEServerCallbacks {
+#if defined(CONFIG_BLUEDROID_ENABLED)
+  void onConnect(BLEServer *pServer, esp_ble_gatts_cb_param_t *param) {
+    (void)pServer;
+    if (param != nullptr) {
+      String peer = formatBleAddress(param->connect.remote_bda);
+      recordProximityPeer(peer);
+      // Older commands without a pairing code keep the previous behavior.
+      if (proximityPairCode.length() == 0) recordProximityPair(peer);
+    }
+  }
+#elif defined(CONFIG_NIMBLE_ENABLED)
+  void onConnect(BLEServer *pServer, ble_gap_conn_desc *desc) {
+    (void)pServer;
+    if (desc != nullptr) {
+      String peer = formatBleAddress(desc->peer_id_addr.val);
+      recordProximityPeer(peer);
+      if (proximityPairCode.length() == 0) recordProximityPair(peer);
+    }
+  }
+#endif
+  void onDisconnect(BLEServer *pServer) {
+    (void)pServer;
+    // Keep advertising while the 60 second window is still open.
+    if (proximityPairingActive && proximityBleReady) {
+      BLEDevice::startAdvertising();
+    }
+  }
+};
+
+// Web Bluetooth writes ENROLL:<code> to the characteristic. The code is a
+// one-time secret delivered in the pairing command, so a random nearby phone
+// cannot claim the link by connecting alone. On success the characteristic
+// returns OK:<phone BLE address> for the browser to read.
+class ProximityCharacteristicCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *characteristic) override {
+    if (!proximityPairingActive || !proximityBleReady || characteristic == nullptr) return;
+    String value = String(characteristic->getValue().c_str());
+    value.trim();
+    String expected = "ENROLL:" + proximityPairCode;
+    if (proximityPairCode.length() == 0 || value != expected) {
+      characteristic->setValue("ERR:bad-code");
+      Serial.println("BLE: pairing code rejected.");
+      return;
+    }
+    String peer = "";
+    if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+    peer = proximityPeerAddress;
+    if (proximityMutex) xSemaphoreGive(proximityMutex);
+    if (peer.length() < 4) {
+      characteristic->setValue("ERR:no-peer");
+      Serial.println("BLE: pairing write had no peer address.");
+      return;
+    }
+    String response = "OK:" + peer;
+    characteristic->setValue(response.c_str());
+    recordProximityPair(peer);
+  }
+};
+
+void setupProximityBle() {
+  if (proximityBleReady) return;
+  String bleName = "MH-Pair-" + String(DEVICE_ID);
+  if (bleName.length() > 28) bleName = bleName.substring(0, 28);
+  BLEDevice::init(bleName.c_str());
+  proximityBleServer = BLEDevice::createServer();
+  proximityBleServer->setCallbacks(new ProximityServerCallbacks());
+  BLEService *service = proximityBleServer->createService("12345678-1234-1234-1234-1234567890AB");
+  BLECharacteristic *characteristic = service->createCharacteristic(
+    "12345678-1234-1234-1234-1234567890AC",
+    BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
+  characteristic->setCallbacks(new ProximityCharacteristicCallbacks());
+  characteristic->setValue("WAITING");
+  service->start();
+  proximityCharacteristic = characteristic;
+  proximityAdvertising = BLEDevice::getAdvertising();
+  proximityAdvertising->addServiceUUID(service->getUUID());
+  proximityAdvertising->setScanResponse(true);
+  proximityAdvertising->setMinPreferred(0x06);
+  proximityAdvertising->setMinPreferred(0x12);
+  proximityBleReady = true;
+  Serial.println("BLE: proximity radio initialized.");
+}
+
+void startProximityPairingMode(const String &pairCode) {
+  setupProximityBle();
+  if (!proximityBleReady) return;
+  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+  proximityPairDetected = false;
+  proximityPairAddress = "";
+  proximityPairIrk = "";
+  proximityPeerAddress = "";
+  proximityPairCode = pairCode;
+  proximityPairingActive = true;
+  if (proximityMutex) xSemaphoreGive(proximityMutex);
+  if (proximityCharacteristic) proximityCharacteristic->setValue("WAITING");
+  BLEDevice::startAdvertising();
+  Serial.println("BLE: pairing advertising started (60 s window).");
+}
+
+void stopProximityPairingMode() {
+  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+  proximityPairingActive = false;
+  proximityPairCode = "";
+  proximityPeerAddress = "";
+  if (proximityMutex) xSemaphoreGive(proximityMutex);
+  if (proximityBleReady) BLEDevice::stopAdvertising();
+  Serial.println("BLE: pairing advertising stopped.");
+}
+
+bool proximityIdActive(const String &id) {
+  if (id.length() == 0) return false;
+  String peers = "";
+  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+  peers = activeProximityIds;
+  if (proximityMutex) xSemaphoreGive(proximityMutex);
+  return csvHas(peers, id);
+}
+
+String proximityDisplayName(const String &id) {
+  String name = credentialName("prox", id);
+  if (name.length() > 0) return name;
+  return "Bluetooth Proximity";
+}
+
+struct ProximitySample {
+  String id;
+  int samples[PROXIMITY_RSSI_SAMPLES];
+  int count = 0;
+  int next = 0;
+  unsigned long lastSeen = 0;
+};
+ProximitySample proximitySamples[PROXIMITY_MAX_TRACKED];
+
+void noteProximitySample(const String &id, int rssi) {
+  unsigned long now = millis();
+  int slot = -1;
+  for (int i = 0; i < PROXIMITY_MAX_TRACKED; i++) {
+    if (proximitySamples[i].id == id) { slot = i; break; }
+    if (slot < 0 && proximitySamples[i].id.length() == 0) slot = i;
+  }
+  if (slot < 0) {
+    // Reuse the oldest entry when the table is full.
+    unsigned long oldest = (unsigned long)-1;
+    for (int i = 0; i < PROXIMITY_MAX_TRACKED; i++) {
+      if (proximitySamples[i].lastSeen < oldest) {
+        oldest = proximitySamples[i].lastSeen;
+        slot = i;
+      }
+    }
+  }
+  ProximitySample &sample = proximitySamples[slot];
+  if (sample.id != id) {
+    sample.id = id;
+    sample.count = 0;
+    sample.next = 0;
+  }
+  sample.samples[sample.next] = rssi;
+  sample.next = (sample.next + 1) % PROXIMITY_RSSI_SAMPLES;
+  if (sample.count < PROXIMITY_RSSI_SAMPLES) sample.count++;
+  sample.lastSeen = now;
+
+  int total = 0;
+  for (int i = 0; i < sample.count; i++) total += sample.samples[i];
+  int average = total / sample.count;
+
+  int threshold = proximityRssiThreshold;
+  unsigned long cooldown = proximityCooldownMs;
+  if (now < proximityCooldownUntil) return;
+  if (average < threshold) return;
+
+  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+  proximityCooldownUntil = now + cooldown;
+  proximityUnlockPending = true;
+  proximityUnlockId = id;
+  if (proximityMutex) xSemaphoreGive(proximityMutex);
+  Serial.printf("PROXIMITY: %s avg RSSI %d >= %d dBm - request unlock\\n",
+                id.c_str(), average, threshold);
+  sample.count = 0;
+  sample.next = 0;
+}
+
+class ProximityScanCallbacks : public BLEAdvertisedDeviceCallbacks {
+  void onResult(BLEAdvertisedDevice device) override {
+    if (!proximityBleReady) return;
+    if (proximityPairingActive) return;
+    String id = normalizeBleId(String(device.getAddress().toString().c_str()));
+    if (id.length() == 0 || !proximityIdActive(id)) return;
+    noteProximitySample(id, device.getRSSI());
+  }
+};
+
+void proximityBleTask(void *parameter) {
+  (void)parameter;
+  BLEScan *scan = BLEDevice::getScan();
+  scan->setAdvertisedDeviceCallbacks(new ProximityScanCallbacks(), true);
+  scan->setActiveScan(true);
+  scan->setInterval(100);
+  scan->setWindow(60);
+  for (;;) {
+    if (proximityPairingActive) {
+      vTaskDelay(pdMS_TO_TICKS(200));
+      continue;
+    }
+    scan->start(1, false);
+    scan->clearResults();
+    unsigned long now = millis();
+    for (int i = 0; i < PROXIMITY_MAX_TRACKED; i++) {
+      if (proximitySamples[i].id.length() > 0 &&
+          now - proximitySamples[i].lastSeen > PROXIMITY_FORGET_MS) {
+        proximitySamples[i].id = "";
+        proximitySamples[i].count = 0;
+        proximitySamples[i].next = 0;
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(PROXIMITY_SCAN_REST_MS));
+  }
+}
+
+// Runs on the main loop (core 1). The BLE task only sets a request flag, so the
+// relay and display are always driven from the same place as every other unlock.
+void serviceProximityUnlock() {
+  bool pending = false;
+  String id = "";
+  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+  if (proximityUnlockPending) {
+    pending = true;
+    id = proximityUnlockId;
+    proximityUnlockPending = false;
+    proximityUnlockId = "";
+  }
+  if (proximityMutex) xSemaphoreGive(proximityMutex);
+  if (!pending) return;
+  if (doorUnlocked || relayOn || partyMode || remoteEnrollActive()) return;
+  if (millis() < remoteEnrollCooldownUntil) return;
+  if (!proximityIdActive(id)) return;
+  Serial.println("PROXIMITY: active phone within 1 metre - unlocking door.");
+  queueLocalAccessEvent("proximity", normalizeBleId(id), true);
+  granted(proximityDisplayName(id));
+}
+
 // ---------------- Cloud-initiated RFID / fingerprint enrollment ----------------
 // The flow is a small state machine driven from loop(), so heartbeats, the
 // joystick and relay auto-lock are never blocked for the whole enrollment.
@@ -1799,7 +2242,8 @@ void rejectRemoteEnrollment(const String &commandId, const String &nonce,
   Serial.printf("REMOTE ENROLL: rejected (%s)\n", errorCode.c_str());
 }
 
-void completeRemoteEnrollment(const String &uid, int sensorTemplateId) {
+void completeRemoteEnrollment(const String &uid, int sensorTemplateId,
+                              const String &bleAddress = "", const String &irk = "") {
   remoteEnrollCooldownUntil = millis() + 5000UL;
   String commandId = remoteEnroll.commandId;
   String nonce = remoteEnroll.deliveryNonce;
@@ -1811,7 +2255,7 @@ void completeRemoteEnrollment(const String &uid, int sensorTemplateId) {
   remoteEnroll = RemoteEnrollJob();
 
   queueRemoteAck(commandId, nonce, true, "", 0, expiresAtMs,
-                 commandType, uid, sensorTemplateId);
+                 commandType, uid, sensorTemplateId, bleAddress, irk);
   rgbGreen();
   successBeep();
   homeRestoreAt = millis() + 1500UL;
@@ -1819,6 +2263,10 @@ void completeRemoteEnrollment(const String &uid, int sensorTemplateId) {
     rememberCredentialName("rfid", uid, enrollLabel);
     drawEnrollScreen("ENROLLED!", cardDisplayName(uid).c_str());
     Serial.printf("REMOTE ENROLL: RFID saved %s\n", uid.c_str());
+  } else if (commandType == "enroll-proximity") {
+    rememberCredentialName("prox", bleAddress, enrollLabel);
+    drawEnrollScreen("PAIRED!", bleAddress.c_str());
+    Serial.printf("REMOTE ENROLL: Bluetooth phone paired %s\n", bleAddress.c_str());
   } else {
     addFingerprintInventory(sensorTemplateId);
     rememberCredentialName("fp", String(sensorTemplateId), enrollLabel);
@@ -1830,6 +2278,7 @@ void completeRemoteEnrollment(const String &uid, int sensorTemplateId) {
 
 void failRemoteEnrollment(const String &errorCode) {
   if (!remoteEnrollActive()) return;
+  if (remoteEnroll.commandType == "enroll-proximity") stopProximityPairingMode();
   remoteEnrollCooldownUntil = millis() + 5000UL;
   String commandId = remoteEnroll.commandId;
   String nonce = remoteEnroll.deliveryNonce;
@@ -1853,6 +2302,7 @@ void failRemoteEnrollment(const String &errorCode) {
 // no acknowledgement is sent and standby returns immediately.
 void cancelRemoteEnrollment() {
   if (!remoteEnrollActive()) return;
+  if (remoteEnroll.commandType == "enroll-proximity") stopProximityPairingMode();
   remoteEnrollCooldownUntil = millis() + 3000UL;
   remoteEnrollPhase = RE_IDLE;
   remoteEnroll = RemoteEnrollJob();
@@ -1866,7 +2316,7 @@ void cancelRemoteEnrollment() {
 
 void startRemoteEnrollment(const String &commandId, const String &nonce,
                            const String &commandType, const String &label,
-                           uint64_t expiresAtMs) {
+                           uint64_t expiresAtMs, const String &pairingCode) {
   int templateId = 0;
 
   if (commandType == "enroll-fingerprint") {
@@ -1879,11 +2329,14 @@ void startRemoteEnrollment(const String &commandId, const String &nonce,
       rejectRemoteEnrollment(commandId, nonce, commandType, expiresAtMs, "storage-full");
       return;
     }
-  } else {
+  } else if (commandType == "enroll-rfid") {
     if (cardCount() >= MAX_CARDS) {
       rejectRemoteEnrollment(commandId, nonce, commandType, expiresAtMs, "storage-full");
       return;
     }
+  } else if (commandType != "enroll-proximity") {
+    rejectRemoteEnrollment(commandId, nonce, commandType, expiresAtMs, "unsupported-command");
+    return;
   }
 
   remoteEnroll.commandId = commandId;
@@ -1903,6 +2356,11 @@ void startRemoteEnrollment(const String &commandId, const String &nonce,
     remoteEnrollPhase = RE_RFID;
     drawEnrollScreen("ENROLL MODE", "TAP CARD", true, false);
     Serial.println("REMOTE ENROLL: waiting for RFID card.");
+  } else if (commandType == "enroll-proximity") {
+    remoteEnrollPhase = RE_PROXIMITY;
+    startProximityPairingMode(pairingCode);
+    drawEnrollScreen("PAIRING MODE", "CONNECT PHONE", true, true);
+    Serial.println("REMOTE ENROLL: BLE pairing window open (60 s).");
   } else {
     remoteEnrollPhase = RE_FP_FIRST;
     drawEnrollScreen("ENROLL MODE", "PLACE FINGER", true, true);
@@ -1916,7 +2374,10 @@ void serviceRemoteEnrollment() {
   unsigned long now = millis();
   uint64_t nowMs = (uint64_t)time(nullptr) * 1000ULL;
 
-  if (now - remoteEnroll.startedAt >= ENROLL_TIMEOUT_MS ||
+  unsigned long timeoutMs = remoteEnroll.commandType == "enroll-proximity"
+    ? PROXIMITY_PAIR_WINDOW_MS
+    : ENROLL_TIMEOUT_MS;
+  if (now - remoteEnroll.startedAt >= timeoutMs ||
       (remoteEnroll.expiresAtMs > 0 && nowMs > 0 && nowMs >= remoteEnroll.expiresAtMs)) {
     failRemoteEnrollment("enrollment-timeout");
     return;
@@ -1929,6 +2390,21 @@ void serviceRemoteEnrollment() {
     lastSupabaseHeartbeat = now;
     sendSupabaseHeartbeat();
     now = millis();
+  }
+
+  if (remoteEnroll.commandType == "enroll-proximity") {
+    bool detected = false;
+    String address = "";
+    if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+    if (proximityPairDetected) {
+      detected = true;
+      address = proximityPairAddress;
+    }
+    if (proximityMutex) xSemaphoreGive(proximityMutex);
+    if (!detected) return;
+    stopProximityPairingMode();
+    completeRemoteEnrollment("", 0, address, "");
+    return;
   }
 
   if (remoteEnroll.commandType == "enroll-rfid") {
@@ -2086,10 +2562,16 @@ void setup() {
       configuredUnlockDurationMs = storedDuration;
       activeUnlockDurationMs = storedDuration;
     }
+    int storedRssi = prefs.getInt("proxRssi", PROXIMITY_RSSI_THRESHOLD);
+    if (storedRssi <= -30 && storedRssi >= -90) proximityRssiThreshold = storedRssi;
+    unsigned long storedCooldown = prefs.getUInt("proxCool", PROXIMITY_COOLDOWN_MS);
+    if (storedCooldown >= 5000 && storedCooldown <= 300000) proximityCooldownMs = storedCooldown;
+    activeProximityIds = normalizeBleIdCsv(prefs.getString("proxPeers", ""));
   }
 
   supabaseTlsClient.setCACert(SUPABASE_ROOT_CA);
 
+  proximityMutex = xSemaphoreCreateMutex();
   heartbeatMutex = xSemaphoreCreateMutex();
   if (heartbeatMutex != nullptr) {
     xTaskCreatePinnedToCore(heartbeatNetworkTask, "supabase-hb", 10240, nullptr, 1,
@@ -2118,12 +2600,20 @@ void setup() {
   configTime(0, 0, "pool.ntp.org", "time.google.com");
   ntpStarted = true;
 
+  // BLE proximity scanning runs on core 0 so the main door loop on core 1 is
+  // never blocked. Pairing advertising is started only by a website command.
+  setupProximityBle();
+  if (proximityBleReady) {
+    xTaskCreatePinnedToCore(proximityBleTask, "ble-proximity", 6144, nullptr, 1, nullptr, 0);
+  }
+
   successBeep(); showHome();
 }
 
 // ---------------- Main loop ----------------
 void loop() {
   serviceHeartbeatNetwork();
+  serviceProximityUnlock();
   bool wifiConnected = (WiFi.status() == WL_CONNECTED);
 
   // The standby screen shows the connection marker. Redraw it only when the

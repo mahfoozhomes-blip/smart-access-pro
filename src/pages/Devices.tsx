@@ -32,6 +32,7 @@ const CAPABILITY_LABELS: Record<keyof Device['capabilities'], string> = {
   remoteUnlock: 'Remote unlock',
   rfidEnrollment: 'RFID enrollment',
   fingerprintEnrollment: 'Fingerprint enrollment',
+  proximityEnrollment: 'BLE proximity',
 };
 
 export function Devices() {
@@ -222,7 +223,10 @@ function blankDevice(): Device {
       remoteUnlock: true,
       rfidEnrollment: true,
       fingerprintEnrollment: true,
+      proximityEnrollment: true,
     },
+    proximityRssiThreshold: -62,
+    proximityCooldownMs: 30000,
     ipAddress: null,
     isDemo: false,
     createdAt: new Date().toISOString(),
@@ -248,7 +252,14 @@ function DeviceForm({
   const key = `${open}-${device?.deviceId ?? 'new'}`;
   if (open && initialised !== key) {
     setInitialised(key);
-    setDraft(device ? { ...device, capabilities: { ...device.capabilities } } : blankDevice());
+    setDraft(
+      device
+        ? {
+            ...device,
+            capabilities: { ...blankDevice().capabilities, ...device.capabilities },
+          }
+        : blankDevice(),
+    );
     setError(null);
   }
 
@@ -282,11 +293,21 @@ function DeviceForm({
         20000,
         Math.max(500, Math.round(Number(draft.unlockDurationMs) || 3000)),
       );
+      const proximityRssiThreshold = Math.min(
+        -30,
+        Math.max(-90, Math.round(Number(draft.proximityRssiThreshold ?? -62))),
+      );
+      const proximityCooldownMs = Math.min(
+        300000,
+        Math.max(5000, Math.round(Number(draft.proximityCooldownMs ?? 30000))),
+      );
       await data.saveDevice({
         ...draft,
         deviceName: draft.deviceName.trim(),
         floorId: entrance?.floorId ?? draft.floorId,
         unlockDurationMs,
+        proximityRssiThreshold,
+        proximityCooldownMs,
       });
       toast.success(
         device ? 'Controller updated' : 'Controller record created',
@@ -408,6 +429,40 @@ function DeviceForm({
         <Field label="Device ID" htmlFor="dev-id" hint="Must match the ID compiled into the firmware.">
           <Input id="dev-id" value={draft.deviceId} readOnly className="bg-navy-50 font-mono text-[12px]" />
         </Field>
+        <Field
+          label="Proximity RSSI threshold (dBm)"
+          htmlFor="dev-prox-rssi"
+          hint="About -60 to -65 dBm for 1 metre. A stronger signal is a higher number."
+        >
+          <Input
+            id="dev-prox-rssi"
+            type="number"
+            min={-90}
+            max={-30}
+            step={1}
+            value={draft.proximityRssiThreshold ?? -62}
+            onChange={(e) =>
+              setDraft({ ...draft, proximityRssiThreshold: Number(e.target.value) })
+            }
+          />
+        </Field>
+        <Field
+          label="Proximity cooldown (ms)"
+          htmlFor="dev-prox-cooldown"
+          hint="Time after a proximity unlock before it can trigger again."
+        >
+          <Input
+            id="dev-prox-cooldown"
+            type="number"
+            min={5000}
+            max={300000}
+            step={1000}
+            value={draft.proximityCooldownMs ?? 30000}
+            onChange={(e) =>
+              setDraft({ ...draft, proximityCooldownMs: Number(e.target.value) })
+            }
+          />
+        </Field>
 
         <div className="sm:col-span-2 space-y-3 rounded-xl border border-white/10 bg-navy-50/60 p-3.5">
           <Toggle
@@ -425,6 +480,14 @@ function DeviceForm({
             }
             label="Firmware supports fingerprint enrollment"
             description="Templates are created and stored on the R307S sensor; the backend only records the slot ID."
+          />
+          <Toggle
+            checked={draft.capabilities.proximityEnrollment !== false}
+            onChange={(next) =>
+              setDraft({ ...draft, capabilities: { ...draft.capabilities, proximityEnrollment: next } })
+            }
+            label="Firmware supports Bluetooth proximity"
+            description="Enables Bluetooth pairing and 1-metre proximity auto-unlock on the controller."
           />
           <Toggle
             checked={draft.hasDoorSensor}

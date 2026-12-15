@@ -36,6 +36,7 @@ const METHOD_LABELS: Record<AccessMethod, string> = {
   remote: 'Remote unlock',
   rfid: 'RFID',
   fingerprint: 'Fingerprint',
+  proximity: 'Bluetooth proximity',
 };
 
 /**
@@ -508,12 +509,17 @@ export function Tenants() {
                   const tenantFingerprints = data.fingerprintRecords.filter(
                     (record) => record.assignedUserId && linkedIds.has(record.assignedUserId),
                   );
+                  const tenantProximity = data.proximityCredentials.filter(
+                    (record) => record.assignedUserId && linkedIds.has(record.assignedUserId),
+                  );
                   const tenantWindowEnded = hasTenantAccessEnded(tenant);
                   const tenantActive = tenant.status === 'active' && !tenantWindowEnded;
                   const remoteAllowed = tenantActive && tenant.permissions.remoteUnlock;
                   const rfidAllowed = tenantActive && tenantCards.some((card) => card.enabled);
                   const fingerprintAllowed =
                     tenantActive && tenantFingerprints.some((record) => record.enabled);
+                  const proximityAllowed =
+                    tenantActive && tenantProximity.some((record) => record.enabled);
                   const methodsLocked = busy || !tenantActive;
                   return (
                     <li key={entry.key} className="px-4 py-3 sm:px-5">
@@ -578,6 +584,17 @@ export function Tenants() {
                               disabled={methodsLocked}
                               onToggle={() =>
                                 void changeTenantMethod(tenant, 'fingerprint', !fingerprintAllowed)
+                              }
+                            />
+                            <MethodPill
+                              label="Bluetooth Proximity"
+                              icon="wifi"
+                              active={proximityAllowed}
+                              enrolled={tenantProximity.length > 0}
+                              emptyLabel="Not Registered"
+                              disabled={methodsLocked}
+                              onToggle={() =>
+                                void changeTenantMethod(tenant, 'proximity', !proximityAllowed)
                               }
                             />
                           </div>
@@ -703,12 +720,18 @@ export function Tenants() {
                 const fingerprints = data.fingerprintRecords.filter(
                   (record) => record.assignedUserId && subjectIds.has(record.assignedUserId),
                 );
+                const proximities = data.proximityCredentials.filter(
+                  (record) => record.assignedUserId && subjectIds.has(record.assignedUserId),
+                );
                 const remoteAllowed = remoteActive && !accessRevoked;
                 const rfidEnrolled = cards.length > 0;
                 const fingerprintEnrolled = fingerprints.length > 0;
+                const proximityEnrolled = proximities.length > 0;
                 const rfidAllowed = !accessRevoked && cards.some((card) => card.enabled);
                 const fingerprintAllowed =
                   !accessRevoked && fingerprints.some((record) => record.enabled);
+                const proximityAllowed =
+                  !accessRevoked && proximities.some((record) => record.enabled);
                 const methodsLocked = busy || isSelf || account.role === 'owner' || accessRevoked;
                 const canDeleteEntry = !isSelf && account.role !== 'owner';
                 return (
@@ -773,6 +796,17 @@ export function Tenants() {
                             disabled={methodsLocked}
                             onToggle={() =>
                               void changeMethod(account, 'fingerprint', !fingerprintAllowed)
+                            }
+                          />
+                          <MethodPill
+                            label="Bluetooth Proximity"
+                            icon="wifi"
+                            active={proximityAllowed}
+                            enrolled={proximityEnrolled}
+                            emptyLabel="Not Registered"
+                            disabled={methodsLocked}
+                            onToggle={() =>
+                              void changeMethod(account, 'proximity', !proximityAllowed)
                             }
                           />
                         </div>
@@ -1404,6 +1438,7 @@ function MethodPill({
   icon,
   active,
   enrolled = true,
+  emptyLabel = 'None',
   disabled,
   onToggle,
 }: {
@@ -1411,10 +1446,11 @@ function MethodPill({
   icon: IconName;
   active: boolean;
   enrolled?: boolean;
+  emptyLabel?: string;
   disabled?: boolean;
   onToggle: () => void;
 }) {
-  const state = enrolled ? (active ? 'Active' : 'Revoked') : 'None';
+  const state = enrolled ? (active ? 'Active' : 'Revoked') : emptyLabel;
   return (
     <button
       type="button"

@@ -19,6 +19,7 @@ import type {
   FingerprintRecord,
   Floor,
   Invitation,
+  ProximityCredential,
   RfidCard,
   Tenant,
   UnlockCommand,
@@ -50,11 +51,13 @@ import {
 import { isDemoMode as configuredDemoMode } from '../lib/env';
 import type { RepoMode, Repository } from '../services/repository';
 import {
+  createProximityPairingLink,
   performCredentialDelete,
   performEnrollment,
   performRemoteUnlock,
   type CredentialDeleteOutcome,
   type EnrollmentOutcome,
+  type ProximityPairingLink,
   type UnlockOutcome,
 } from '../services/unlockService';
 
@@ -66,6 +69,7 @@ interface DataState {
   tenants: Tenant[];
   rfidCards: RfidCard[];
   fingerprintRecords: FingerprintRecord[];
+  proximityCredentials: ProximityCredential[];
   accessEvents: AccessEvent[];
   unlockCommands: UnlockCommand[];
   cameras: CameraConfig[];
@@ -80,6 +84,7 @@ const EMPTY_DATA: DataState = {
   tenants: [],
   rfidCards: [],
   fingerprintRecords: [],
+  proximityCredentials: [],
   accessEvents: [],
   unlockCommands: [],
   cameras: [],
@@ -127,6 +132,8 @@ interface DataValue extends DataState {
   removeFingerprint: (record: FingerprintRecord) => Promise<CredentialDeleteOutcome>;
   clearFingerprints: () => Promise<CredentialDeleteOutcome>;
   reconcileFingerprints: () => Promise<CredentialDeleteOutcome>;
+  saveProximity: (record: ProximityCredential) => Promise<void>;
+  removeProximity: (record: ProximityCredential) => Promise<CredentialDeleteOutcome>;
   saveTenant: (tenant: Tenant) => Promise<void>;
   /** Deletes the tenancy and cleans up linked accounts, links and credentials. */
   removeTenant: (tenantId: string) => Promise<void>;
@@ -151,10 +158,17 @@ interface DataValue extends DataState {
   setPartyMode: (deviceId: string, enabled: boolean) => Promise<void>;
   startEnrollment: (
     deviceId: string,
-    kind: 'fingerprint' | 'rfid',
+    kind: 'fingerprint' | 'rfid' | 'proximity',
     label: string,
     onCommandId?: (commandId: string) => void,
   ) => Promise<EnrollmentOutcome>;
+  createProximityLink: (
+    deviceId: string,
+    label: string,
+    assignedUserId: string,
+    assignedName: string,
+    role: string,
+  ) => Promise<ProximityPairingLink>;
   resetDemoData: () => Promise<void>;
 }
 
@@ -272,6 +286,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           tenants,
           rfidCards,
           fingerprintRecords,
+          proximityCredentials,
           accessEvents,
           unlockCommands,
           cameras,
@@ -284,6 +299,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           repo.getAll('tenants'),
           repo.getAll('rfidCards'),
           repo.getAll('fingerprintRecords'),
+          repo.getAll('proximityCredentials'),
           repo.getAll('accessEvents'),
           repo.getAll('unlockCommands'),
           repo.getAll('cameras'),
@@ -332,6 +348,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           tenants,
           rfidCards: uniqueCards,
           fingerprintRecords: uniqueFingerprints,
+          proximityCredentials,
           accessEvents: labelledEvents,
           unlockCommands,
           cameras,
@@ -719,6 +736,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setData((prev) => ({
       ...prev,
       fingerprintRecords: prev.fingerprintRecords.filter((item) => !ids.has(item.recordId)),
+    }));
+  }, []);
+
+  const upsertLocalProximity = useCallback((record: ProximityCredential) => {
+    setData((prev) => ({
+      ...prev,
+      proximityCredentials: [
+        record,
+        ...prev.proximityCredentials.filter(
+          (item) =>
+            item.proximityId !== record.proximityId &&
+            item.bleAddress !== record.bleAddress,
+        ),
+      ],
+    }));
+  }, []);
+
+  const removeLocalProximity = useCallback((proximityIds: string[]) => {
+    const ids = new Set(proximityIds);
+    setData((prev) => ({
+      ...prev,
+      proximityCredentials: prev.proximityCredentials.filter(
+        (item) => !ids.has(item.proximityId),
+      ),
     }));
   }, []);
 
@@ -1411,6 +1452,56 @@ export function AppProvider({ children }: { children: ReactNode }) {
     };
   }, [data.devices, data.entrances, data.rfidCards, data.users, data.tenants, persistEntranceUpdates, refresh, removeLocalCards, requireRepo]);
 
+  const saveProximity = useCallback(
+    async (record: ProximityCredential) => {
+      const next: ProximityCredential = record.enabled
+        ? { ...record, suspendedForAccess: false }
+        : { ...record, suspendedForAccess: true };
+      upsertLocalProximity(next);
+      try {
+        await requireRepo().set('proximityCredentials', next.proximityId, next);
+      } catch (err) {
+        removeLocalProximity([next.proximityId]);
+        throw err;
+      }
+    },
+    [removeLocalProximity, requireRepo, upsertLocalProximity],
+  );
+
+  const removeProximity = useCallback(
+    async (record: ProximityCredential): Promise<CredentialDeleteOutcome> => {
+      const activeRepo = requireRepo();
+      removeLocalProximity([record.proximityId]);
+      const restore = () => upsertLocalProximity(record);
+      let hardwareMessage = 'Bluetooth pairing deleted from the website.';
+      if (activeRepo.mode !== 'demo') {
+        const device = data.devices.find(
+          (item) => item.entranceId === record.entranceId && item.capabilities.proximityEnrollment !== false,
+        ) ?? data.devices.find((item) => item.capabilities.proximityEnrollment !== false);
+        if (device) {
+          const outcome = await performCredentialDelete({
+            repo: activeRepo,
+            device,
+            kind: 'proximity',
+            target: 'single',
+            bleAddress: record.bleAddress,
+            waitForAck: false,
+          });
+          if (outcome.message) hardwareMessage = outcome.message;
+        }
+      }
+      try {
+        await activeRepo.remove('proximityCredentials', record.proximityId);
+      } catch (err) {
+        restore();
+        throw err;
+      }
+      void refresh();
+      return { ok: true, message: hardwareMessage, simulated: activeRepo.mode === 'demo' };
+    },
+    [data.devices, refresh, removeLocalProximity, requireRepo, upsertLocalProximity],
+  );
+
   const reconcileFingerprints = useCallback(async (): Promise<CredentialDeleteOutcome> => {
     const activeRepo = requireRepo();
     const validAssigneeIds = new Set([
@@ -2023,6 +2114,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const fingerprintChanges = fingerprints.filter((record) =>
         enabled ? record.suspendedForAccess === true : record.enabled,
       );
+      const proximities = data.proximityCredentials.filter((record) =>
+        record.assignedUserId ? credentialSubjects.has(record.assignedUserId) : false,
+      );
+      const proximityChanges = proximities.filter((record) =>
+        enabled ? record.suspendedForAccess === true : record.enabled,
+      );
       // Restore also has to repair a half-revoked account: an older revocation
       // may have disabled the tenancy or cleared Remote Unlock without the
       // profile status changing. Revoke likewise clears a leftover permission.
@@ -2074,12 +2171,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
         enabled ? { enabled: true, suspendedForAccess: false } : { enabled: false, suspendedForAccess: true };
       const fingerprintPatch = (): Partial<FingerprintRecord> =>
         enabled ? { enabled: true, suspendedForAccess: false } : { enabled: false, suspendedForAccess: true };
+      const proximityPatch = (): Partial<ProximityCredential> =>
+        enabled ? { enabled: true, suspendedForAccess: false } : { enabled: false, suspendedForAccess: true };
 
       // Render the whole cascade on click; persistence follows in parallel.
       const linkPatches = new Map(linkChanges.map((item) => [item.invitationId, linkPatch(item)]));
       const accountPatches = new Map(accountChanges.map((item) => [item.uid, userPatch(item)]));
       const cardIds = new Set(cardChanges.map((card) => card.cardId));
       const fingerprintIds = new Set(fingerprintChanges.map((record) => record.recordId));
+      const proximityIds = new Set(proximityChanges.map((record) => record.proximityId));
       setData((prev) => ({
         ...prev,
         users: prev.users.map((item) => {
@@ -2101,6 +2201,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         fingerprintRecords: prev.fingerprintRecords.map((record) =>
           fingerprintIds.has(record.recordId) ? { ...record, ...fingerprintPatch() } : record,
         ),
+        proximityCredentials: prev.proximityCredentials.map((record) =>
+          proximityIds.has(record.proximityId) ? { ...record, ...proximityPatch() } : record,
+        ),
       }));
 
       try {
@@ -2116,6 +2219,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           ...fingerprintChanges.map((record) =>
             activeRepo.set('fingerprintRecords', record.recordId, { ...record, ...fingerprintPatch() }),
           ),
+          ...proximityChanges.map((record) =>
+            activeRepo.set('proximityCredentials', record.proximityId, { ...record, ...proximityPatch() }),
+          ),
         ]);
       } catch (err) {
         void refresh();
@@ -2126,6 +2232,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       currentUser,
       data.fingerprintRecords,
       data.invitations,
+      data.proximityCredentials,
       data.rfidCards,
       data.tenants,
       data.users,
@@ -2192,11 +2299,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const fingerprints = data.fingerprintRecords.filter(
         (record) => record.assignedUserId && subjectIds.has(record.assignedUserId),
       );
+      const proximities = data.proximityCredentials.filter(
+        (record) => record.assignedUserId && subjectIds.has(record.assignedUserId),
+      );
       const cardChanges = method === 'rfid'
         ? cards.filter((card) => (enabled ? card.suspendedForAccess === true : card.enabled))
         : [];
       const fingerprintChanges = method === 'fingerprint'
         ? fingerprints.filter((record) =>
+            enabled ? record.suspendedForAccess === true : record.enabled,
+          )
+        : [];
+      const proximityChanges = method === 'proximity'
+        ? proximities.filter((record) =>
             enabled ? record.suspendedForAccess === true : record.enabled,
           )
         : [];
@@ -2232,6 +2347,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const fingerprintPatch: Partial<FingerprintRecord> = enabled
         ? { enabled: true, suspendedForAccess: false }
         : { enabled: false, suspendedForAccess: true };
+      const proximityPatch: Partial<ProximityCredential> = enabled
+        ? { enabled: true, suspendedForAccess: false }
+        : { enabled: false, suspendedForAccess: true };
       const linkPatch = (invitation: Invitation): Partial<Invitation> => {
         if (!enabled) return { status: 'revoked', suspendedForAccess: true };
         const expired = !invitation.noExpiry && Date.parse(invitation.validUntil) <= Date.now();
@@ -2247,6 +2365,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // and a failed write reconciles from the database.
       const cardIds = new Set(cardChanges.map((card) => card.cardId));
       const fingerprintIds = new Set(fingerprintChanges.map((record) => record.recordId));
+      const proximityIds = new Set(proximityChanges.map((record) => record.proximityId));
       const linkPatches = new Map(
         linkChanges.map((invitation) => [invitation.invitationId, linkPatch(invitation)]),
       );
@@ -2265,6 +2384,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ),
         fingerprintRecords: prev.fingerprintRecords.map((record) =>
           fingerprintIds.has(record.recordId) ? { ...record, ...fingerprintPatch } : record,
+        ),
+        proximityCredentials: prev.proximityCredentials.map((record) =>
+          proximityIds.has(record.proximityId) ? { ...record, ...proximityPatch } : record,
         ),
         invitations: prev.invitations.map((invitation) => {
           const patch = linkPatches.get(invitation.invitationId);
@@ -2287,6 +2409,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           ...fingerprintChanges.map((record) =>
             activeRepo.set('fingerprintRecords', record.recordId, { ...record, ...fingerprintPatch }),
           ),
+          ...proximityChanges.map((record) =>
+            activeRepo.set('proximityCredentials', record.proximityId, { ...record, ...proximityPatch }),
+          ),
         ]);
       } catch (err) {
         void refresh();
@@ -2306,6 +2431,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       currentUser,
       data.fingerprintRecords,
       data.invitations,
+      data.proximityCredentials,
       data.rfidCards,
       data.tenants,
       data.users,
@@ -2339,11 +2465,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const fingerprints = data.fingerprintRecords.filter(
         (record) => record.assignedUserId && subjectIds.has(record.assignedUserId),
       );
+      const proximities = data.proximityCredentials.filter(
+        (record) => record.assignedUserId && subjectIds.has(record.assignedUserId),
+      );
       const cardChanges = method === 'rfid'
         ? cards.filter((card) => (enabled ? card.suspendedForAccess === true : card.enabled))
         : [];
       const fingerprintChanges = method === 'fingerprint'
         ? fingerprints.filter((record) =>
+            enabled ? record.suspendedForAccess === true : record.enabled,
+          )
+        : [];
+      const proximityChanges = method === 'proximity'
+        ? proximities.filter((record) =>
             enabled ? record.suspendedForAccess === true : record.enabled,
           )
         : [];
@@ -2375,6 +2509,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const fingerprintPatch: Partial<FingerprintRecord> = enabled
         ? { enabled: true, suspendedForAccess: false }
         : { enabled: false, suspendedForAccess: true };
+      const proximityPatch: Partial<ProximityCredential> = enabled
+        ? { enabled: true, suspendedForAccess: false }
+        : { enabled: false, suspendedForAccess: true };
       const linkPatch = (invitation: Invitation): Partial<Invitation> => {
         if (!enabled) return { status: 'revoked', suspendedForAccess: true };
         const expired = !invitation.noExpiry && Date.parse(invitation.validUntil) <= Date.now();
@@ -2388,6 +2525,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       const cardIds = new Set(cardChanges.map((card) => card.cardId));
       const fingerprintIds = new Set(fingerprintChanges.map((record) => record.recordId));
+      const proximityIds = new Set(proximityChanges.map((record) => record.proximityId));
       const userIds = new Set(userPatches.map((entry) => entry.account.uid));
       const linkPatches = new Map(
         linkChanges.map((invitation) => [invitation.invitationId, linkPatch(invitation)]),
@@ -2408,6 +2546,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ),
         fingerprintRecords: prev.fingerprintRecords.map((record) =>
           fingerprintIds.has(record.recordId) ? { ...record, ...fingerprintPatch } : record,
+        ),
+        proximityCredentials: prev.proximityCredentials.map((record) =>
+          proximityIds.has(record.proximityId) ? { ...record, ...proximityPatch } : record,
         ),
         invitations: prev.invitations.map((invitation) => {
           const patch = linkPatches.get(invitation.invitationId);
@@ -2430,6 +2571,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           ...fingerprintChanges.map((record) =>
             activeRepo.set('fingerprintRecords', record.recordId, { ...record, ...fingerprintPatch }),
           ),
+          ...proximityChanges.map((record) =>
+            activeRepo.set('proximityCredentials', record.proximityId, { ...record, ...proximityPatch }),
+          ),
         ]);
       } catch (err) {
         void refresh();
@@ -2439,6 +2583,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [
       data.fingerprintRecords,
       data.invitations,
+      data.proximityCredentials,
       data.rfidCards,
       data.tenants,
       data.users,
@@ -2574,7 +2719,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const startEnrollment = useCallback(
     async (
       deviceId: string,
-      kind: 'fingerprint' | 'rfid',
+      kind: 'fingerprint' | 'rfid' | 'proximity',
       label: string,
       onCommandId?: (commandId: string) => void,
     ): Promise<EnrollmentOutcome> => {
@@ -2585,6 +2730,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // The caller saves the new record locally right after this resolves, so a
       // full reload here would only race the controller inventory import.
       return performEnrollment({ repo: activeRepo, device, kind, label, onCommandId });
+    },
+    [data.devices, requireRepo],
+  );
+
+  const createProximityLink = useCallback(
+    async (
+      deviceId: string,
+      label: string,
+      assignedUserId: string,
+      assignedName: string,
+      role: string,
+    ): Promise<ProximityPairingLink> => {
+      const activeRepo = requireRepo();
+      const freshDevice = await activeRepo.get('devices', deviceId).catch(() => null);
+      const device = freshDevice ?? data.devices.find((d) => d.deviceId === deviceId);
+      if (!device) return { ok: false, message: 'Unknown controller.', simulated: false };
+      return createProximityPairingLink({
+        repo: activeRepo,
+        device,
+        label,
+        assignedUserId,
+        assignedName,
+        role,
+      });
     },
     [data.devices, requireRepo],
   );
@@ -2658,6 +2827,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       removeFingerprint,
       clearFingerprints,
       reconcileFingerprints,
+      saveProximity,
+      removeProximity,
       saveTenant,
       removeTenant,
       deleteUser,
@@ -2672,6 +2843,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       requestUnlock,
       setPartyMode,
       startEnrollment,
+      createProximityLink,
       resetDemoData,
     }),
     [
@@ -2698,6 +2870,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       removeFingerprint,
       clearFingerprints,
       reconcileFingerprints,
+      saveProximity,
+      removeProximity,
       saveTenant,
       removeTenant,
       deleteUser,
@@ -2712,6 +2886,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       requestUnlock,
       setPartyMode,
       startEnrollment,
+      createProximityLink,
       resetDemoData,
     ],
   );

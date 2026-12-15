@@ -519,6 +519,12 @@
       "verify_jwt": false,
       "import_map": "./functions/tenant-link/deno.json",
       "entrypoint": "./functions/tenant-link/index.ts"
+    },
+    "proximity-pairing": {
+      "enabled": true,
+      "verify_jwt": false,
+      "import_map": "./functions/proximity-pairing/deno.json",
+      "entrypoint": "./functions/proximity-pairing/index.ts"
     }
   }
 }

@@ -71,6 +71,7 @@ const ROLE_PILL: Record<Role, string> = {
 const METHOD_META: Record<CredentialType, { label: string; icon: IconName; tone: 'brand' | 'green' | 'violet' | 'slate' | 'red' }> = {
   rfid: { label: 'RFID', icon: 'card', tone: 'brand' },
   fingerprint: { label: 'Fingerprint', icon: 'fingerprint', tone: 'green' },
+  proximity: { label: 'Bluetooth Proximity', icon: 'wifi', tone: 'green' },
   remote: { label: 'Remote Unlock', icon: 'unlock', tone: 'violet' },
   exit: { label: 'Exit Button', icon: 'logout', tone: 'brand' },
   admin: { label: 'Admin Action', icon: 'settings', tone: 'slate' },

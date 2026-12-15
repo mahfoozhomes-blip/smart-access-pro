@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { Icon, Logo } from '../components/Icon';
 import { Alert, Badge, Button, Card, Spinner } from '../components/ui';
+import { saveInviteLaunchToken } from '../lib/pwaLaunch';
 import {
   getTenantLinkStatus,
   loadTenantLinkSession,
@@ -67,6 +68,8 @@ export function TenantLinkAccess() {
   };
 
   useEffect(() => {
+    // Remember this shareable link so a home-screen launch from `/` reopens it.
+    if (token) saveInviteLaunchToken(token);
     void load();
     // The token is the only input; load is intentionally recreated per token.
     // eslint-disable-next-line react-hooks/exhaustive-deps

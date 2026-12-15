@@ -34,6 +34,7 @@ const NAV: NavEntry[] = [
     children: [
       { to: '/fingerprints', label: 'Manage Fingerprints', icon: 'fingerprint', permission: 'credentials.manage' },
       { to: '/rfid', label: 'Manage RFID Cards', icon: 'card', permission: 'credentials.manage' },
+      { to: '/proximity', label: 'Manage Proximity', icon: 'wifi', permission: 'credentials.manage' },
       { to: '/remote-access', label: 'Remote Access', icon: 'unlock', permission: 'device.remoteUnlock' },
       { to: '/devices', label: 'Controllers', icon: 'chip', permission: 'devices.manage' },
     ],
