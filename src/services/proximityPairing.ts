@@ -1,7 +1,7 @@
 import { supabase } from '../lib/supabaseClient';
 
 export const PROXIMITY_BLE_SERVICE_UUID = '12345678-1234-1234-1234-1234567890ab';
-export const PROXIMITY_BLE_CHARACTERISTIC_UUID = '12345678-1234-1234-1234-1234567890AC';
+export const PROXIMITY_BLE_CHARACTERISTIC_UUID = '12345678-1234-1234-1234-1234567890ac';
 
 export interface ProximityPairingSession {
   success: true;
