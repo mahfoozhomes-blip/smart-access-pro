@@ -169,7 +169,7 @@ const devices: Device[] = [
       fingerprintEnrollment: true,
       proximityEnrollment: true,
     },
-    proximityRssiThreshold: -62,
+    proximityRssiThreshold: -77,
     proximityCooldownMs: 30000,
     ipAddress: '192.168.1.42',
     isDemo: true,

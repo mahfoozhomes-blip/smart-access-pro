@@ -34,17 +34,20 @@ export function Proximity() {
   const [addOpen, setAddOpen] = useState(false);
   const [deleting, setDeleting] = useState<ProximityCredential | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [clearOpen, setClearOpen] = useState(false);
+  const [clearBusy, setClearBusy] = useState(false);
+  const [reconcileOpen, setReconcileOpen] = useState(false);
+  const [reconcileBusy, setReconcileBusy] = useState(false);
 
-  const validAssigneeIds = useMemo(
-    () => new Set([...data.users.map((account) => account.uid), ...data.tenants.map((tenant) => tenant.tenantId)]),
-    [data.users, data.tenants],
-  );
+  // List every enrolled phone. A credential whose assignee was deleted or
+  // renamed must stay visible so an administrator can enable, disable or
+  // remove it; filtering by current user IDs hid real enrolled phones.
   const records = useMemo(
     () =>
-      data.proximityCredentials
-        .filter((record) => !record.assignedUserId || validAssigneeIds.has(record.assignedUserId))
-        .sort((a, b) => b.registeredAt.localeCompare(a.registeredAt)),
-    [data.proximityCredentials, validAssigneeIds],
+      [...data.proximityCredentials].sort((a, b) =>
+        String(b.registeredAt ?? '').localeCompare(String(a.registeredAt ?? '')),
+      ),
+    [data.proximityCredentials],
   );
 
   const toggle = async (record: ProximityCredential) => {
@@ -78,6 +81,37 @@ export function Proximity() {
     }
   };
 
+  const confirmClear = async () => {
+    setClearBusy(true);
+    try {
+      const result = await data.clearProximity();
+      if (!result.ok) {
+        toast.error('Proximity not cleared', result.message);
+        return;
+      }
+      toast.success('All Bluetooth proximity cleared', result.message);
+      setClearOpen(false);
+    } catch (err) {
+      toast.error('Could not clear proximity', err instanceof Error ? err.message : undefined);
+    } finally {
+      setClearBusy(false);
+    }
+  };
+
+  const confirmReconcile = async () => {
+    setReconcileBusy(true);
+    try {
+      const result = await data.reconcileProximity();
+      if (!result.ok) toast.error('Proximity not reconciled', result.message);
+      else toast.success('Proximity reconciled', result.message);
+      setReconcileOpen(false);
+    } catch (err) {
+      toast.error('Reconcile failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setReconcileBusy(false);
+    }
+  };
+
   return (
     <div>
       <ScreenHeader
@@ -85,6 +119,23 @@ export function Proximity() {
         back={() => navigate('/')}
         actions={
           <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+            <Button
+              variant="secondary"
+              icon="refresh"
+              loading={reconcileBusy}
+              onClick={() => setReconcileOpen(true)}
+              className="w-full justify-center whitespace-nowrap sm:w-auto"
+            >
+              Reconcile Proximity
+            </Button>
+            <Button
+              variant="secondary"
+              icon="trash"
+              onClick={() => setClearOpen(true)}
+              className="w-full justify-center whitespace-nowrap sm:w-auto"
+            >
+              Clear all
+            </Button>
             <Button
               icon="plus"
               onClick={() => setAddOpen(true)}
@@ -103,12 +154,19 @@ export function Proximity() {
               <IconTile icon="wifi" tone="brand" size="lg" className="mx-auto rounded-full" />
               <p className="mt-3 text-[13.5px] font-semibold text-navy-800">No Bluetooth phones paired</p>
               <p className="mx-auto mt-1 max-w-md text-[12px] leading-relaxed text-navy-500">
-                Select a user and start pairing. The controller advertises for 60 seconds. Connect the phone
+                Select a user and start pairing. The controller advertises for 90 seconds. Connect the phone
                 once from its Bluetooth settings, and the phone is linked to that user.
               </p>
-              <div className="mt-3 flex justify-center">
+              <div className="mt-3 flex flex-wrap justify-center gap-2">
                 <Button icon="plus" onClick={() => setAddOpen(true)}>
                   Start Bluetooth Pairing
+                </Button>
+                <Button
+                  variant="secondary"
+                  icon="refresh"
+                  onClick={() => setReconcileOpen(true)}
+                >
+                  Reconcile Proximity
                 </Button>
               </div>
             </div>
@@ -125,7 +183,7 @@ export function Proximity() {
                     </p>
                     <p className="truncate text-[11.5px] text-navy-400">
                       {record.label} · {record.bleAddress}
-                      {record.irk ? ' · IRK saved' : ''} · {ROLE_SHORT[record.role === 'unknown' ? 'tenant' : record.role]}
+                      {record.irk ? ' · IRK saved' : ' · IRK missing'} · {ROLE_SHORT[record.role === 'unknown' ? 'tenant' : record.role]}
                       {record.source === 'demo' && ' · demo'}
                     </p>
                   </div>
@@ -164,10 +222,10 @@ export function Proximity() {
         <div className="mt-3 space-y-2">
           {demoMode && <Badge tone="demo">Demo records</Badge>}
           <p className="text-[11px] leading-relaxed text-navy-400">
-            The ESP32-S3 scans for enrolled phones with an active proximity badge. When the averaged signal
-            is about 1 metre away (RSSI threshold), the door unlocks once and then waits for the cooldown.
-            Revoked or unregistered phones are ignored. Fingerprint, RFID, camera and remote unlock are
-            unchanged.
+            The ESP32-S3 scans for enrolled phones with an active proximity badge. When one advertisement
+            is at or above the RSSI threshold, the door unlocks once and then waits for the cooldown. Leaving
+            range clears presence; returning after the cooldown unlocks again. Revoked or unregistered phones
+            are ignored. Fingerprint, RFID, camera and remote unlock are unchanged.
           </p>
         </div>
       </div>
@@ -193,6 +251,50 @@ export function Proximity() {
       >
         <p className="text-[13px] text-navy-600">
           {deleting?.assignedName} · {deleting?.bleAddress}
+        </p>
+      </Modal>
+
+      <Modal
+        open={reconcileOpen}
+        onClose={() => setReconcileOpen(false)}
+        title="Reconcile Proximity?"
+        description="Ghost, stale, orphan and duplicate phones are permanently deleted from the controller and the database; valid active phones are kept."
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setReconcileOpen(false)} disabled={reconcileBusy}>
+              Cancel
+            </Button>
+            <Button onClick={() => void confirmReconcile()} loading={reconcileBusy}>
+              Reconcile Proximity
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[13px] text-navy-600">
+          {data.proximityCredentials.length} database record{data.proximityCredentials.length === 1 ? '' : 's'} will be checked against the controller. Ghost phones are deleted from the hardware and the database. The controller must be online to remove the hardware copy.
+        </p>
+      </Modal>
+
+      <Modal
+        open={clearOpen}
+        onClose={() => setClearOpen(false)}
+        title="Clear all Bluetooth proximity pairings?"
+        description="Every stored phone peer, IRK and BLE bond is deleted from the controller, and every proximity record is removed from the website. This cannot be undone."
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setClearOpen(false)} disabled={clearBusy}>
+              Cancel
+            </Button>
+            <Button variant="danger" onClick={() => void confirmClear()} loading={clearBusy}>
+              Delete all pairings
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[13px] text-navy-600">
+          {data.proximityCredentials.length} phone{data.proximityCredentials.length === 1 ? '' : 's'} will be deleted. Controllers are queued to erase their stored peers and bonds on the next heartbeat.
         </p>
       </Modal>
     </div>
@@ -461,7 +563,7 @@ function PairProximityModal({ open, onClose }: { open: boolean; onClose: () => v
             ) : (
               <Alert tone="info" title="Waiting for the phone">
                 {linkStatus?.commandStatus === 'pending'
-                  ? 'The controller is advertising for 60 seconds. The tenant must open the link and tap Connect in Chrome.'
+                  ? 'The controller is advertising for 90 seconds. The tenant must open the link and tap Connect in Chrome.'
                   : 'Open the link on the phone, then tap Connect in Chrome. The link starts the controller pairing window.'}
               </Alert>
             )}
@@ -475,7 +577,7 @@ function PairProximityModal({ open, onClose }: { open: boolean; onClose: () => v
           <ol className="space-y-1.5 text-[12px] text-navy-600">
             <li>1. Create a one-time link and send it to the tenant or owner.</li>
             <li>2. They open it in Chrome on their phone. No portal login is needed.</li>
-            <li>3. The page opens a 60 second Bluetooth pairing window on the controller.</li>
+            <li>3. The page opens a 90 second Bluetooth pairing window on the controller.</li>
             <li>4. They tap Connect and choose the lock in the browser list.</li>
             <li>5. The phone is saved to the selected user and the link stops working.</li>
           </ol>

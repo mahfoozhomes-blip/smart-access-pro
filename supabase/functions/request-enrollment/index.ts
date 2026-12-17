@@ -560,9 +560,9 @@ Deno.serve(async (req: Request) => {
     }
 
     const now = new Date();
-    // Pairing mode on the controller lasts 60 seconds; keep the command valid
-    // just long enough to receive the acknowledgement.
-    const ttlMs = kind === "proximity" && action === "enroll" ? 65000 : 120000;
+    // Pairing mode on the controller lasts 90 seconds. Keep the command valid
+    // for 120 seconds so the bond/IRK wait and acknowledgement can still finish.
+    const ttlMs = 120000;
     const expiresAt = new Date(now.getTime() + ttlMs);
     const commandId = `cmd_${crypto.randomUUID().replaceAll("-", "").toUpperCase()}`;
 

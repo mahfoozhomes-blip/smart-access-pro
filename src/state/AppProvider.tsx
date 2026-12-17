@@ -134,6 +134,8 @@ interface DataValue extends DataState {
   reconcileFingerprints: () => Promise<CredentialDeleteOutcome>;
   saveProximity: (record: ProximityCredential) => Promise<void>;
   removeProximity: (record: ProximityCredential) => Promise<CredentialDeleteOutcome>;
+  clearProximity: () => Promise<CredentialDeleteOutcome>;
+  reconcileProximity: () => Promise<CredentialDeleteOutcome>;
   saveTenant: (tenant: Tenant) => Promise<void>;
   /** Deletes the tenancy and cleans up linked accounts, links and credentials. */
   removeTenant: (tenantId: string) => Promise<void>;
@@ -954,7 +956,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
    * marker even if the controller is currently offline or missing.
    */
   const credentialEntrances = useCallback(
-    (capability: 'rfidEnrollment' | 'fingerprintEnrollment', entranceIds?: string[]): Entrance[] => {
+    (capability: 'rfidEnrollment' | 'fingerprintEnrollment' | 'proximityEnrollment', entranceIds?: string[]): Entrance[] => {
       const explicit = (entranceIds ?? []).filter((id) => id.length > 0);
       if (explicit.length > 0) {
         const wanted = new Set(explicit);
@@ -1033,6 +1035,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
           deletedFingerprintSlots: [
             ...new Set([...(entrance.deletedFingerprintSlots ?? []), ...wanted]),
           ],
+        }),
+      );
+    },
+    [credentialEntrances, patchEntranceMarkers],
+  );
+
+  /** Marks BLE identities as permanently deleted so heartbeats stop importing them. */
+  const tombstoneProximity = useCallback(
+    async (ids: string[], entranceIds?: string[]) => {
+      const wanted = [...new Set(
+        ids
+          .map((id) => String(id).toUpperCase().replace(/[^0-9A-Z]/g, ''))
+          .filter((id) => id.length >= 4),
+      )];
+      const targets = credentialEntrances('proximityEnrollment', entranceIds);
+      if (wanted.length === 0 || targets.length === 0) return;
+      await patchEntranceMarkers(
+        targets.map((entrance) => entrance.entranceId),
+        (entrance) => ({
+          ...entrance,
+          deletedProximityIds: [...new Set([...(entrance.deletedProximityIds ?? []), ...wanted])],
         }),
       );
     },
@@ -1474,10 +1497,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       removeLocalProximity([record.proximityId]);
       const restore = () => upsertLocalProximity(record);
       let hardwareMessage = 'Bluetooth pairing deleted from the website.';
+      const device = data.devices.find(
+        (item) => item.entranceId === record.entranceId && item.capabilities.proximityEnrollment !== false,
+      ) ?? data.devices.find((item) => item.capabilities.proximityEnrollment !== false);
       if (activeRepo.mode !== 'demo') {
-        const device = data.devices.find(
-          (item) => item.entranceId === record.entranceId && item.capabilities.proximityEnrollment !== false,
-        ) ?? data.devices.find((item) => item.capabilities.proximityEnrollment !== false);
         if (device) {
           const outcome = await performCredentialDelete({
             repo: activeRepo,
@@ -1489,6 +1512,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
           });
           if (outcome.message) hardwareMessage = outcome.message;
         }
+        // Keep the heartbeat inventory from re-importing this phone before the
+        // controller has processed the delete command.
+        await tombstoneProximity(
+          [record.bleAddress],
+          [record.entranceId, device?.entranceId ?? ''],
+        );
       }
       try {
         await activeRepo.remove('proximityCredentials', record.proximityId);
@@ -1499,8 +1528,201 @@ export function AppProvider({ children }: { children: ReactNode }) {
       void refresh();
       return { ok: true, message: hardwareMessage, simulated: activeRepo.mode === 'demo' };
     },
-    [data.devices, refresh, removeLocalProximity, requireRepo, upsertLocalProximity],
+    [data.devices, refresh, removeLocalProximity, requireRepo, tombstoneProximity, upsertLocalProximity],
   );
+
+  const clearProximity = useCallback(async (): Promise<CredentialDeleteOutcome> => {
+    const activeRepo = requireRepo();
+    const eligibleDevices = data.devices.filter(
+      (item) => item.capabilities.proximityEnrollment !== false,
+    );
+    let queuedDevices = 0;
+    if (activeRepo.mode !== 'demo') {
+      for (const device of eligibleDevices) {
+        await performCredentialDelete({
+          repo: activeRepo,
+          device,
+          kind: 'proximity',
+          target: 'all',
+          waitForAck: false,
+        });
+        queuedDevices += 1;
+      }
+    }
+
+    const removedIds = data.proximityCredentials.map((record) => record.proximityId);
+    await activeRepo.clearCollection('proximityCredentials');
+    removeLocalProximity(removedIds);
+
+    // Tombstone every phone we knew about (database rows plus the controller's
+    // last inventory) so an in-flight heartbeat cannot re-import a stale copy.
+    const normalizeId = (value: string | undefined) =>
+      String(value ?? '').toUpperCase().replace(/[^0-9A-Z]/g, '');
+    const clearedIds = [
+      ...data.proximityCredentials.map((record) => normalizeId(record.bleAddress)),
+      ...data.devices.flatMap((device) =>
+        (device.inventory?.proximity ?? []).map((peer) => normalizeId(peer.id)),
+      ),
+    ].filter((id) => id.length >= 4);
+    await tombstoneProximity(clearedIds, [
+      ...data.proximityCredentials.map((record) => record.entranceId),
+      ...eligibleDevices.map((device) => device.entranceId),
+    ]);
+
+    return {
+      ok: true,
+      message: activeRepo.mode === 'demo'
+        ? 'All Bluetooth proximity pairings were cleared from the website.'
+        : `All Bluetooth proximity pairings were cleared. ${queuedDevices} controller(s) were queued to erase their stored peers and bonds.`,
+      simulated: activeRepo.mode === 'demo',
+    };
+  }, [data.devices, data.proximityCredentials, removeLocalProximity, requireRepo, tombstoneProximity]);
+
+  const reconcileProximity = useCallback(async (): Promise<CredentialDeleteOutcome> => {
+    const activeRepo = requireRepo();
+    const validAssigneeIds = new Set([
+      ...data.users.map((account) => account.uid),
+      ...data.tenants.map((tenant) => tenant.tenantId),
+    ]);
+    const normalizeId = (value: string | undefined) =>
+      String(value ?? '').toUpperCase().replace(/[^0-9A-Z]/g, '');
+    const isGhostProximity = (record: ProximityCredential): boolean => {
+      if (record.assignedUserId && !validAssigneeIds.has(record.assignedUserId)) return true;
+      if (!record.assignedUserId && record.role === 'unknown') {
+        const label = (record.label ?? '').trim();
+        if (/^Bluetooth Phone\b/i.test(label)) return true;
+      }
+      return false;
+    };
+
+    const ghostRecords = data.proximityCredentials.filter(isGhostProximity);
+    const removeIds = new Set(ghostRecords.map((record) => record.proximityId));
+    const keptRecords = data.proximityCredentials.filter(
+      (record) => !removeIds.has(record.proximityId),
+    );
+
+    // Keep one row per BLE address and delete duplicate copies.
+    const seenAddresses = new Set<string>();
+    for (const record of keptRecords) {
+      const id = normalizeId(record.bleAddress);
+      if (!id) continue;
+      if (seenAddresses.has(id)) removeIds.add(record.proximityId);
+      else seenAddresses.add(id);
+    }
+
+    const keptIds = new Set(
+      keptRecords
+        .filter((record) => !removeIds.has(record.proximityId))
+        .map((record) => normalizeId(record.bleAddress))
+        .filter((id) => id.length >= 4),
+    );
+
+    const deletedGhostIds = new Set<string>();
+    const tombstoneByEntrance = new Map<string, Set<string>>();
+    const failedDevices = new Set<string>();
+
+    for (const device of data.devices) {
+      if (device.capabilities.proximityEnrollment === false) continue;
+      const entrance = data.entrances.find((item) => item.entranceId === device.entranceId);
+      const alreadyDeleted = new Set(
+        (entrance?.deletedProximityIds ?? []).map((id) => normalizeId(id)),
+      );
+      const inventoryIds = [...new Set(
+        (device.inventory?.proximity ?? [])
+          .map((peer) => normalizeId(peer.id))
+          .filter((id) => id.length >= 4),
+      )];
+      const deviceGhosts = inventoryIds.filter(
+        (id) => !keptIds.has(id) && !alreadyDeleted.has(id),
+      );
+      if (deviceGhosts.length === 0) continue;
+
+      let deletedHere = true;
+      if (activeRepo.mode !== 'demo' && device.status !== 'online') {
+        deletedHere = false;
+      } else if (activeRepo.mode !== 'demo') {
+        for (const id of deviceGhosts) {
+          const outcome = await performCredentialDelete({
+            repo: activeRepo,
+            device,
+            kind: 'proximity',
+            target: 'single',
+            bleAddress: id,
+          });
+          if (outcome.ok) deletedGhostIds.add(id);
+          else deletedHere = false;
+        }
+      } else {
+        for (const id of deviceGhosts) deletedGhostIds.add(id);
+      }
+      if (!deletedHere) failedDevices.add(device.deviceName || device.deviceId);
+
+      const bucket = tombstoneByEntrance.get(device.entranceId) ?? new Set<string>();
+      for (const id of deviceGhosts) bucket.add(id);
+      tombstoneByEntrance.set(device.entranceId, bucket);
+    }
+
+    for (const record of ghostRecords) {
+      const id = normalizeId(record.bleAddress);
+      if (!id || keptIds.has(id)) continue;
+      const bucket = tombstoneByEntrance.get(record.entranceId) ?? new Set<string>();
+      bucket.add(id);
+      tombstoneByEntrance.set(record.entranceId, bucket);
+    }
+
+    let databaseFailed = false;
+    if (removeIds.size > 0) {
+      try {
+        await activeRepo.removeMany('proximityCredentials', [...removeIds]);
+      } catch {
+        databaseFailed = true;
+      }
+      removeLocalProximity([...removeIds]);
+    }
+
+    if (tombstoneByEntrance.size > 0) {
+      const targets = data.entrances.filter((entrance) =>
+        tombstoneByEntrance.has(entrance.entranceId),
+      );
+      await persistEntranceUpdates(
+        targets.map((entrance) => ({
+          ...entrance,
+          deletedProximityIds: [...new Set([
+            ...(entrance.deletedProximityIds ?? []).map((id) => normalizeId(id)),
+            ...(tombstoneByEntrance.get(entrance.entranceId) ?? []),
+          ])],
+        })),
+      );
+    }
+
+    void refresh();
+
+    const summary: string[] = [];
+    if (deletedGhostIds.size > 0) {
+      summary.push(
+        `found and permanently deleted ${deletedGhostIds.size} ghost phone(s) from the controller and database`,
+      );
+    }
+    if (removeIds.size > 0) {
+      summary.push(`removed ${removeIds.size} stale, duplicate or ghost proximity record(s) from the database`);
+    }
+    if (failedDevices.size > 0) {
+      summary.push(
+        `could not delete the controller copy on ${[...failedDevices].join(', ')} (offline or unsupported firmware); it is hidden and will not be re-imported`,
+      );
+    }
+    if (databaseFailed) {
+      summary.push('the website database did not confirm the cleanup; the controller heartbeat retries it');
+    }
+
+    return {
+      ok: failedDevices.size === 0 && !databaseFailed,
+      message: summary.length === 0
+        ? 'No ghost or stale proximity phones were found; nothing needed deleting.'
+        : `Proximity reconcile: ${summary.join('; ')}.`,
+      simulated: activeRepo.mode === 'demo',
+    };
+  }, [data.devices, data.entrances, data.proximityCredentials, data.tenants, data.users, persistEntranceUpdates, refresh, removeLocalProximity, requireRepo]);
 
   const reconcileFingerprints = useCallback(async (): Promise<CredentialDeleteOutcome> => {
     const activeRepo = requireRepo();
@@ -1772,6 +1994,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const tenantFingerprints = data.fingerprintRecords.filter(
         (record) => record.assignedUserId === tenantId,
       );
+      const linkedProximities = data.proximityCredentials.filter(
+        (record) => record.assignedUserId && linkedUserIds.has(record.assignedUserId) && record.enabled,
+      );
+      const tenantProximities = data.proximityCredentials.filter(
+        (record) => record.assignedUserId === tenantId,
+      );
       const unlinked = new Map(
         linkedUsers.map((account) => [
           account.uid,
@@ -1795,6 +2023,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ...linkedCards.map((card) => activeRepo.set('rfidCards', card.cardId, { ...card, enabled: false })),
         ...linkedFingerprints.map((record) =>
           activeRepo.set('fingerprintRecords', record.recordId, { ...record, enabled: false }),
+        ),
+        ...linkedProximities.map((record) =>
+          activeRepo.set('proximityCredentials', record.proximityId, { ...record, enabled: false }),
         ),
         ...[...unlinked].map(([uid, patch]) => activeRepo.update('users', uid, patch)),
       ]);
@@ -1830,15 +2061,33 @@ export function AppProvider({ children }: { children: ReactNode }) {
             waitForAck: false,
           });
         }
+        for (const record of tenantProximities) {
+          const device = data.devices.find(
+            (item) => item.entranceId === record.entranceId && item.capabilities.proximityEnrollment !== false,
+          ) ?? data.devices.find((item) => item.capabilities.proximityEnrollment !== false);
+          if (!device) continue;
+          await performCredentialDelete({
+            repo: activeRepo,
+            device,
+            kind: 'proximity',
+            target: 'single',
+            bleAddress: record.bleAddress,
+            waitForAck: false,
+          });
+        }
       }
       await tombstoneCards(tenantCards.map((card) => card.uid));
       await tombstoneFingerprints(
         tenantFingerprints.map((record) => Number(record.sensorTemplateId)),
       );
+      await tombstoneProximity(tenantProximities.map((record) => record.bleAddress));
       await Promise.all([
         ...tenantCards.map((card) => activeRepo.remove('rfidCards', card.cardId)),
         ...tenantFingerprints.map((record) =>
           activeRepo.remove('fingerprintRecords', record.recordId),
+        ),
+        ...tenantProximities.map((record) =>
+          activeRepo.remove('proximityCredentials', record.proximityId),
         ),
       ]);
 
@@ -1849,6 +2098,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const fingerprintIds = new Set(linkedFingerprints.map((record) => record.recordId));
       const tenantCardIds = new Set(tenantCards.map((card) => card.cardId));
       const tenantFingerprintIds = new Set(tenantFingerprints.map((record) => record.recordId));
+      const linkedProximityIds = new Set(linkedProximities.map((record) => record.proximityId));
+      const tenantProximityIds = new Set(tenantProximities.map((record) => record.proximityId));
       setData((prev) => ({
         ...prev,
         tenants: prev.tenants.filter((tenant) => tenant.tenantId !== tenantId),
@@ -1865,6 +2116,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
           .map((record) =>
             fingerprintIds.has(record.recordId) ? { ...record, enabled: false } : record,
           ),
+        proximityCredentials: prev.proximityCredentials
+          .filter((record) => !tenantProximityIds.has(record.proximityId))
+          .map((record) =>
+            linkedProximityIds.has(record.proximityId) ? { ...record, enabled: false } : record,
+          ),
         users: prev.users.map((account) => {
           const patch = unlinked.get(account.uid);
           return patch ? { ...account, ...patch } : account;
@@ -1873,8 +2129,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       void refresh();
     },
     [
+      data.devices,
       data.fingerprintRecords,
       data.invitations,
+      data.proximityCredentials,
       data.rfidCards,
       data.tenants,
       data.users,
@@ -1883,6 +2141,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       requireRepo,
       tombstoneCards,
       tombstoneFingerprints,
+      tombstoneProximity,
     ],
   );
 
@@ -1926,9 +2185,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
           record.assignedUserId === uid ||
           Boolean(tenant && lastOfTenant && record.assignedUserId === tenant.tenantId),
       );
+      const proximities = data.proximityCredentials.filter(
+        (record) =>
+          record.assignedUserId === uid ||
+          Boolean(tenant && lastOfTenant && record.assignedUserId === tenant.tenantId),
+      );
       const linkIds = links.map((invitation) => invitation.invitationId);
       const cardIds = cards.map((card) => card.cardId);
       const fingerprintIds = fingerprints.map((record) => record.recordId);
+      const proximityIds = proximities.map((record) => record.proximityId);
       const dropTenant = lastOfTenant ? tenant : null;
 
       // The person, their share keys and their credentials leave the screens on
@@ -1936,6 +2201,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const removedLinks = new Set(linkIds);
       const removedCards = new Set(cardIds);
       const removedFingerprints = new Set(fingerprintIds);
+      const removedProximities = new Set(proximityIds);
       setData((prev) => ({
         ...prev,
         users: prev.users.filter((item) => item.uid !== uid),
@@ -1946,6 +2212,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         rfidCards: prev.rfidCards.filter((card) => !removedCards.has(card.cardId)),
         fingerprintRecords: prev.fingerprintRecords.filter(
           (record) => !removedFingerprints.has(record.recordId),
+        ),
+        proximityCredentials: prev.proximityCredentials.filter(
+          (record) => !removedProximities.has(record.proximityId),
         ),
       }));
 
@@ -1961,6 +2230,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             [
               ...cards.map((card) => card.entranceId),
               ...fingerprints.map((record) => record.entranceId),
+              ...proximities.map((record) => record.entranceId),
             ].filter((id) => id.length > 0),
           ),
         ];
@@ -1974,6 +2244,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         );
         await tombstoneFingerprints(
           fingerprints.map((record) => Number(record.sensorTemplateId)),
+          credentialEntranceIds,
+        );
+        await tombstoneProximity(
+          proximities.map((record) => record.bleAddress),
           credentialEntranceIds,
         );
 
@@ -2007,6 +2281,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
               waitForAck: false,
             });
           }
+          for (const record of proximities) {
+            const device = data.devices.find(
+              (item) => item.entranceId === record.entranceId && item.capabilities.proximityEnrollment !== false,
+            ) ?? data.devices.find((item) => item.capabilities.proximityEnrollment !== false);
+            if (!device) continue;
+            await performCredentialDelete({
+              repo: activeRepo,
+              device,
+              kind: 'proximity',
+              target: 'single',
+              bleAddress: record.bleAddress,
+              waitForAck: false,
+            });
+          }
         }
 
         // The profile delete cascades to the person's share keys, RFID cards,
@@ -2024,6 +2312,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           // a ghost the next reconcile had to find again.
           ...cards.map((card) => activeRepo.remove('rfidCards', card.cardId)),
           ...fingerprints.map((record) => activeRepo.remove('fingerprintRecords', record.recordId)),
+          ...proximities.map((record) => activeRepo.remove('proximityCredentials', record.proximityId)),
           dropTenant ? activeRepo.remove('tenants', dropTenant.tenantId) : Promise.resolve(),
         ]);
       } catch (err) {
@@ -2038,8 +2327,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
     [
       currentUser,
+      data.devices,
       data.fingerprintRecords,
       data.invitations,
+      data.proximityCredentials,
       data.rfidCards,
       data.tenants,
       data.users,
@@ -2048,6 +2339,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       requireRepo,
       tombstoneCards,
       tombstoneFingerprints,
+      tombstoneProximity,
     ],
   );
 
@@ -2829,6 +3121,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       reconcileFingerprints,
       saveProximity,
       removeProximity,
+      clearProximity,
+      reconcileProximity,
       saveTenant,
       removeTenant,
       deleteUser,
@@ -2872,6 +3166,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       reconcileFingerprints,
       saveProximity,
       removeProximity,
+      clearProximity,
+      reconcileProximity,
       saveTenant,
       removeTenant,
       deleteUser,

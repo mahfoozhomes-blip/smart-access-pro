@@ -7,7 +7,7 @@
  *  - /api/* (device commands, invitations)
  * Sensitive data (tokens, camera streams, unlock commands) is never precached.
  */
-const CACHE = 'mahfooz-homes-v14';
+const CACHE = 'mahfooz-homes-v15';
 const PRECACHE = ['/offline.html', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {

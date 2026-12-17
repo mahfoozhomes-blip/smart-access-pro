@@ -37,6 +37,8 @@ type BluetoothGattServer = {
 type BluetoothDevice = {
   name?: string;
   gatt?: BluetoothGattServer;
+  addEventListener?(type: 'gattserverdisconnected', listener: () => void): void;
+  removeEventListener?(type: 'gattserverdisconnected', listener: () => void): void;
 };
 
 type BluetoothApi = {
@@ -47,6 +49,8 @@ type BluetoothApi = {
 };
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+const clockStamp = () => new Date().toISOString().slice(11, 23);
 
 function bluetoothApi(): BluetoothApi | null {
   if (typeof navigator === 'undefined') return null;
@@ -64,6 +68,7 @@ export function ProximityPairing() {
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState<'idle' | 'preparing' | 'connecting' | 'waiting' | 'paired'>('idle');
   const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [steps, setSteps] = useState<string[]>([]);
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -77,12 +82,14 @@ export function ProximityPairing() {
 
   const pollPairingStatus = useCallback(
     async (commandId: string, fallbackName: string): Promise<boolean> => {
-      for (let attempt = 0; attempt < 80; attempt += 1) {
-        await sleep(attempt < 10 ? 300 : 700);
+      // Wait longer than the 90 s pairing window plus acknowledgement grace.
+      for (let attempt = 0; attempt < 160; attempt += 1) {
+        await sleep(attempt < 10 ? 300 : 750);
         if (!mounted.current) return false;
         try {
           const status = await getProximityPairingStatus(token as string, commandId);
           if (status.status === 'paired') {
+            console.info('[BLE ' + clockStamp() + '] controller reported paired (ack)', status.proximityId ?? status.bleAddress ?? '');
             setPhase('paired');
             setPrepared(null);
             setOutcome({
@@ -93,6 +100,7 @@ export function ProximityPairing() {
             return true;
           }
           if (status.status === 'failed') {
+            console.warn('[BLE ' + clockStamp() + '] controller reported failed (ack)', status.errorCode ?? '');
             setPhase('idle');
             setPrepared(null);
             setOutcome({
@@ -150,7 +158,7 @@ export function ProximityPairing() {
         title: result.delivered ? 'Pairing window open' : 'Pairing request sent',
         detail: result.delivered
           ? 'The lock is ready. Tap Connect and choose it in the browser list.'
-          : 'The lock will advertise for 60 seconds. Tap Connect and choose the lock in the browser list.',
+          : 'The lock will advertise for 90 seconds. Tap Connect and choose the lock in the browser list.',
       });
     } catch (err) {
       if (!mounted.current) return;
@@ -176,7 +184,7 @@ export function ProximityPairing() {
         if (!active || !mounted.current) return;
         setSession(next);
         setLoading(false);
-        // Opening the page prepares the 60 second controller window so the
+        // Opening the page prepares the 90 second controller window so the
         // Connect button can call requestDevice directly inside the click.
         try {
           const result = await prepareProximityPairing(token);
@@ -198,7 +206,7 @@ export function ProximityPairing() {
             title: result.delivered ? 'Pairing window open' : 'Pairing request sent',
             detail: result.delivered
               ? 'The lock is ready. Tap Connect and choose it in the browser list.'
-              : 'The lock will advertise for 60 seconds. Tap Connect and choose the lock in the browser list.',
+              : 'The lock will advertise for 90 seconds. Tap Connect and choose the lock in the browser list.',
           });
         } catch (prepareError) {
           if (!active || !mounted.current) return;
@@ -233,11 +241,16 @@ export function ProximityPairing() {
   const connect = async () => {
     if (!token || !session || !prepared || busy || phase === 'paired') return;
     const api = bluetoothApi();
+    console.info(
+      '[BLE] origin=' + window.location.origin +
+        ' secureContext=' + String(window.isSecureContext) +
+        ' bluetoothApi=' + String(Boolean(api)),
+    );
     if (!api) {
       setOutcome({
         tone: 'danger',
         title: 'Web Bluetooth is not available',
-        detail: 'Open this link in Chrome on Android, or Chrome / Edge on a computer. Web Bluetooth needs HTTPS or localhost.',
+        detail: `This page (${window.location.origin}) cannot use Bluetooth here. Web Bluetooth needs HTTPS or localhost. Open the link in Chrome on Android, or Chrome / Edge on a computer.`,
       });
       return;
     }
@@ -245,7 +258,7 @@ export function ProximityPairing() {
       setOutcome({
         tone: 'warning',
         title: 'Pairing window closed',
-        detail: 'Tap Open pairing window again, then tap Connect within 60 seconds.',
+        detail: 'Tap Open pairing window again, then tap Connect within 90 seconds.',
       });
       return;
     }
@@ -257,37 +270,168 @@ export function ProximityPairing() {
       detail: 'Select the door controller from the browser list.',
     });
     let server: BluetoothGattServer | null = null;
+    let disconnectedHandler: (() => void) | null = null;
+    let chosenDevice: BluetoothDevice | null = null;
+    let stage: 'choosing' | 'connecting' | 'discovering' | 'writing' | 'waiting' = 'choosing';
+    const startedAt = Date.now();
+    const lines: string[] = [];
+    setSteps([]);
+    const step = (message: string, detail?: unknown) => {
+      const elapsed = ((Date.now() - startedAt) / 1000).toFixed(2);
+      const line = `+${elapsed}s ${message}`;
+      lines.push(line);
+      if (mounted.current) setSteps([...lines]);
+      if (detail === undefined) console.info(`[BLE +${elapsed}s ${clockStamp()}] ${message}`);
+      else console.info(`[BLE +${elapsed}s ${clockStamp()}] ${message}`, detail);
+    };
+    const errorName = (err: unknown) => (err as { name?: string } | null)?.name ?? '';
+    const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
     try {
       setPhase('connecting');
-      const device = await api.requestDevice({
+      step('opening device chooser');
+      chosenDevice = await api.requestDevice({
         filters: [{ services: [PROXIMITY_BLE_SERVICE_UUID] }],
         optionalServices: [PROXIMITY_BLE_SERVICE_UUID],
       });
-      if (!device.gatt) throw new Error('The selected Bluetooth device does not offer GATT.');
-      server = await device.gatt.connect();
-      const service = await server.getPrimaryService(PROXIMITY_BLE_SERVICE_UUID);
-      const characteristic = await service.getCharacteristic(PROXIMITY_BLE_CHARACTERISTIC_UUID);
+      const device = chosenDevice;
+      step(`device chosen: ${device.name ?? '(no name)'}`);
+      const gatt = device.gatt;
+      if (!gatt) throw new Error('The selected Bluetooth device does not offer GATT.');
+      server = gatt;
+      disconnectedHandler = () => {
+        step(`gattserverdisconnected event (connected=${gatt.connected ? 'true' : 'false'})`);
+      };
+      device.addEventListener?.('gattserverdisconnected', disconnectedHandler);
+
+      // Chrome can resolve gatt.connect() before the link is ready, and the
+      // link can drop right after connect. Wait briefly, then retry cleanly.
+      const ensureGatt = async (label: string, attempt: number): Promise<BluetoothGattServer> => {
+        if (!gatt.connected) {
+          step(`${label}: gatt.connect() (attempt ${attempt})`);
+          await gatt.connect();
+        } else {
+          step(`${label}: GATT already connected (attempt ${attempt})`);
+          return gatt;
+        }
+        for (let wait = 0; wait < 10 && gatt.connected; wait += 1) {
+          await sleep(60);
+        }
+        if (gatt.connected) {
+          // Short stabilization delay before ATT requests.
+          await sleep(150);
+        }
+        if (!gatt.connected) {
+          const err = new Error('GATT server disconnected right after connect.');
+          err.name = 'NetworkError';
+          throw err;
+        }
+        return gatt;
+      };
+
+      const discover = async (): Promise<BluetoothCharacteristic> => {
+        let lastError: unknown = null;
+        for (let attempt = 1; attempt <= 6; attempt += 1) {
+          if (!mounted.current) throw new Error('Pairing was cancelled.');
+          try {
+            const activeGatt = await ensureGatt('discovery', attempt);
+            await sleep(attempt === 1 ? 150 : 250 + attempt * 100);
+            if (!activeGatt.connected) {
+              const err = new Error('GATT server disconnected before service discovery.');
+              err.name = 'NetworkError';
+              throw err;
+            }
+            step(`service discovery start (attempt ${attempt})`);
+            const service = await activeGatt.getPrimaryService(PROXIMITY_BLE_SERVICE_UUID);
+            step(`pairing service found (attempt ${attempt})`);
+            await sleep(80);
+            if (!activeGatt.connected) {
+              const err = new Error('GATT server disconnected before characteristic discovery.');
+              err.name = 'NetworkError';
+              throw err;
+            }
+            step(`characteristic discovery start (attempt ${attempt})`);
+            const characteristic = await service.getCharacteristic(PROXIMITY_BLE_CHARACTERISTIC_UUID);
+            step(`pairing characteristic found (attempt ${attempt})`);
+            return characteristic;
+          } catch (err) {
+            lastError = err;
+            step(`discovery failed (attempt ${attempt}): ${errorName(err) || 'Error'} ${errorMessage(err)}`);
+            if (attempt >= 6) break;
+            await sleep(300 + attempt * 250);
+          }
+        }
+        throw lastError instanceof Error ? lastError : new Error('GATT service discovery failed.');
+      };
+
+      stage = 'discovering';
+      let characteristic = await discover();
+      stage = 'writing';
 
       setOutcome({
         tone: 'info',
         title: 'Pairing with the controller…',
-        detail: 'Sending the one-time pairing code now.',
+        detail: 'Sending the one-time pairing code now. Accept the Bluetooth pairing prompt if the phone shows one.',
       });
-      await characteristic.writeValue(new TextEncoder().encode(`ENROLL:${prepared.pairingCode}`));
+
+      // Bonding can briefly interrupt the first write, and a write sent before
+      // encryption finishes can be dropped without an error. Exchange the
+      // pairing code and reply in rounds: if the reply is still WAITING or
+      // empty, rewrite the same code on the encrypted link and read again.
+      const codePayload = new TextEncoder().encode(`ENROLL:${prepared.pairingCode}`);
       let responseText = '';
-      try {
-        const response = await characteristic.readValue();
-        responseText = new TextDecoder().decode(response).trim();
-      } catch {
-        // Some browsers block the read even after a successful write; the
-        // server status below is authoritative.
+      let lastError: unknown = null;
+      for (let round = 1; round <= 6; round += 1) {
+        try {
+          if (!gatt.connected) {
+            step(`GATT disconnected; reconnecting for pairing round ${round}`);
+            characteristic = await discover();
+            stage = 'writing';
+          }
+          step(`encrypted write of pairing code (round ${round})`);
+          await characteristic.writeValue(codePayload);
+          step('pairing code written');
+          lastError = null;
+
+          await sleep(200);
+          if (!gatt.connected) {
+            step(`GATT disconnected after write; reconnecting (round ${round})`);
+            characteristic = await discover();
+            stage = 'writing';
+          }
+          step(`encrypted read of pairing reply (round ${round})`);
+          const response = await characteristic.readValue();
+          responseText = new TextDecoder().decode(response).trim();
+          step(`pairing reply read: ${responseText || '(empty)'}`);
+          if (responseText.startsWith('OK:') || responseText.startsWith('ERR:')) break;
+          step(`pairing reply not final (${responseText || 'empty'}); rewriting pairing code`);
+        } catch (err) {
+          lastError = err;
+          const name = errorName(err);
+          step(`pairing round ${round} failed: ${name || 'Error'} ${errorMessage(err)}`);
+          const retryable =
+            name === 'NetworkError' || name === 'SecurityError' || name === 'InvalidStateError' || name === '';
+          if (!retryable) break;
+          try {
+            step('reconnecting and rediscovering service for retry');
+            characteristic = await discover();
+            stage = 'writing';
+          } catch (reconnectErr) {
+            step(`reconnect for retry failed: ${errorName(reconnectErr) || 'Error'} ${errorMessage(reconnectErr)}`);
+          }
+        }
+        await sleep(400 + round * 250);
       }
-      if (responseText && !responseText.startsWith('OK:')) {
-        throw new Error(
-          responseText.startsWith('ERR:')
-            ? 'The controller rejected the pairing code. Open the pairing window again and retry.'
-            : 'The controller did not confirm the pairing. Keep the phone near the lock and retry.',
-        );
+      if (responseText.startsWith('ERR:')) {
+        throw new Error('The controller rejected the pairing code. Open the pairing window again and retry.');
+      }
+      if (responseText.startsWith('OK:')) {
+        step('pairing reply accepted by controller: ' + responseText);
+      } else if (lastError && !responseText) {
+        throw lastError;
+      } else if (responseText) {
+        // The write succeeded, so let the server status confirm the pairing.
+        // A stale read (for example "WAITING") must not report a false failure.
+        step('pairing reply was not final; waiting for controller status: ' + responseText);
       }
 
       setPhase('waiting');
@@ -296,31 +440,62 @@ export function ProximityPairing() {
         title: 'Phone connected',
         detail: 'Waiting for the controller to report the pairing to the server…',
       });
+      stage = 'waiting';
+      step('waiting for controller acknowledgement (server status)');
       const paired = await pollPairingStatus(prepared.commandId, session.assignedName);
-      if (paired) {
-        try {
-          server.disconnect();
-        } catch {
-          // The browser closes the link on its own when the page closes.
-        }
+      void paired;
+      try {
+        server.disconnect();
+      } catch {
+        // The browser closes the link on its own when the page closes.
       }
     } catch (err) {
       setPhase('idle');
-      const rawName = (err as { name?: string } | null)?.name ?? '';
-      const detail = rawName === 'NotFoundError'
-        ? 'No lock was found. Make sure the controller is powered on, the pairing window is open, and retry.'
-        : rawName === 'SecurityError'
-          ? 'The browser blocked Bluetooth. Allow Bluetooth for this site and retry.'
-          : err instanceof Error
-            ? err.message
-            : 'The Bluetooth connection failed.';
-      setOutcome({ tone: 'danger', title: 'Could not connect', detail });
+      const rawName = errorName(err);
+      const rawMessage = errorMessage(err);
+      step(`FAILED at ${stage}: ${rawName || 'Error'} ${rawMessage}`);
+      console.error('[BLE ' + clockStamp() + '] failed', { stage, name: rawName, message: rawMessage, error: err });
+      let title = 'Could not connect';
+      let detail: string;
+      if (/localhost/i.test(rawMessage)) {
+        title = 'Local server not found';
+        detail = `The browser reported "${rawMessage}". Open the pairing link on HTTPS, or on localhost, in Chrome / Edge and retry.`;
+      } else if (stage === 'choosing') {
+        if (rawName === 'NotFoundError') {
+          detail = 'No lock was found, or the Bluetooth selection was cancelled. Make sure the controller is powered on and the pairing window is open, then retry.';
+        } else if (rawName === 'SecurityError') {
+          detail = 'The browser blocked Bluetooth. Allow Bluetooth for this site and retry.';
+        } else {
+          detail = rawMessage || 'The Bluetooth selection failed.';
+        }
+      } else if (stage === 'discovering' && rawName === 'NotFoundError') {
+        title = 'Pairing service not found';
+        detail = 'The lock connected, but the browser could not find its pairing service after several retries. Move the phone closer to the lock, turn Bluetooth off and on to clear the phone cache, then retry.';
+      } else if (stage === 'discovering') {
+        title = 'Pairing service not found';
+        detail = `${rawMessage || 'GATT service discovery failed.'} (${rawName || 'GATT error'}). Keep the phone close to the lock and retry. If this phone had an old Bluetooth bond with the lock, remove the old pairing in phone Bluetooth settings first.`;
+      } else if (stage === 'writing') {
+        title = 'Pairing code was not accepted';
+        detail = rawMessage
+          ? `The Bluetooth write failed: ${rawMessage} (${rawName || 'GATT error'}). Accept the phone pairing prompt, remove any old Bluetooth bond with the lock, and retry.`
+          : 'The Bluetooth write failed. Accept the phone pairing prompt and retry.';
+      } else if (rawName === 'NetworkError' || rawName === 'InvalidStateError') {
+        detail = 'The Bluetooth link dropped before pairing finished. Keep the phone close to the lock and retry.';
+      } else if (rawName === 'SecurityError') {
+        detail = 'The browser blocked Bluetooth. Allow Bluetooth for this site and retry.';
+      } else {
+        detail = rawMessage || 'The Bluetooth connection failed.';
+      }
+      setOutcome({ tone: 'danger', title, detail });
       try {
         server?.disconnect();
       } catch {
         // Ignore disconnect errors after a failed connect.
       }
     } finally {
+      if (chosenDevice && disconnectedHandler) {
+        chosenDevice.removeEventListener?.('gattserverdisconnected', disconnectedHandler);
+      }
       if (mounted.current) setBusy(false);
     }
   };
@@ -414,6 +589,19 @@ export function ProximityPairing() {
                   <Alert tone={outcome.tone} title={outcome.title}>
                     {outcome.detail}
                   </Alert>
+                )}
+
+                {steps.length > 0 && (
+                  <div className="rounded-xl border border-white/10 bg-[#111a29] px-3 py-2">
+                    <p className="text-[10px] font-semibold uppercase tracking-wider text-navy-400">
+                      Bluetooth steps
+                    </p>
+                    <div className="mt-1 max-h-40 space-y-0.5 overflow-y-auto font-mono text-[10px] leading-relaxed text-navy-300">
+                      {steps.map((line, index) => (
+                        <p key={index}>{line}</p>
+                      ))}
+                    </div>
+                  </div>
                 )}
 
                 {phase === 'paired' ? (

@@ -15,6 +15,7 @@
 #include <time.h>
 #include <string.h>
 #include <stdlib.h>
+#include <utility>
 #include <SinricPro.h>
 #include <SinricProSwitch.h>
 #include <BLEDevice.h>
@@ -24,6 +25,18 @@
 #include <BLEAdvertising.h>
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
+// Arduino-ESP32 3.3.x uses NimBLE on ESP32-S3. Bluedroid headers such as
+// esp_gap_ble_api.h do not exist in that build. Include the NimBLE host API
+// only when the NimBLE stack is active; BLEDevice.h already includes the
+// Bluedroid headers when an older Bluedroid-based core is selected.
+#if defined(CONFIG_NIMBLE_ENABLED)
+#include <host/ble_hs.h>
+#include <host/ble_sm.h>
+#include <host/ble_store.h>
+#endif
+#include <mbedtls/aes.h>
+#include <mbedtls/error.h>
+#include <esp_heap_caps.h>
 
 // =====================================================
 // PRIVATE CREDENTIALS - FILL THESE VALUES ON YOUR PC
@@ -39,8 +52,13 @@ const char wifiPassword[] = "1111111111";
 #define DEVICE_ID "esp32-ff4fb2b9"
 #define DEVICE_TOKEN "ce3f4b1d8951a865d43968ea47a0902d5442bd932fd88bb45c159d80b982eed4"
 #define SUPABASE_PUBLISHABLE_KEY "sb_publishable_N2s_bMljio9MCDPs3I_X6w_pn3KkkHx"
-#define SUPABASE_HEARTBEAT_URL "https://bdzkiufnstmtqpbiahiv.supabase.co/functions/v1/device-heartbeat"
-#define FIRMWARE_VERSION "0.6.1-unlock20s"
+#define SUPABASE_HOST "bdzkiufnstmtqpbiahiv.supabase.co"
+#define SUPABASE_HEARTBEAT_URL "https://" SUPABASE_HOST "/functions/v1/device-heartbeat"
+#define FIRMWARE_VERSION "0.7.3-nimble"
+// SinricPro keeps a second TLS WebSocket session open. That session uses
+// about 35-45 KB of heap and can block the Supabase HTTPS handshake. Set this
+// to 1 only when Supabase TLS has enough free heap on your controller.
+#define SINRIC_PRO_ENABLED 0
 
 // TRUE = acknowledge without energizing the relay (bench delivery test only).
 // FALSE = execute remote unlock and drive the relay for the requested duration.
@@ -100,21 +118,68 @@ const char wifiPassword[] = "1111111111";
 // =====================================================
 // BLE PROXIMITY AUTO-UNLOCK (configurable)
 // =====================================================
-// Average RSSI at or above this value triggers the unlock. About -60 to -65 dBm
-// is roughly 1 metre. A stronger signal is a higher (less negative) number.
+// Filtered RSSI at or above this value triggers the unlock. About -75 to -80 dBm
+// is roughly 3 to 4 metres. A stronger signal is a higher (less negative) number.
 // The website can override these per controller on the Devices page.
 #ifndef PROXIMITY_RSSI_THRESHOLD
-#define PROXIMITY_RSSI_THRESHOLD -62
+#define PROXIMITY_RSSI_THRESHOLD -77
 #endif
 #ifndef PROXIMITY_COOLDOWN_MS
 #define PROXIMITY_COOLDOWN_MS 30000UL
 #endif
-#define PROXIMITY_PAIR_WINDOW_MS 60000UL
+#define PROXIMITY_PAIR_WINDOW_MS 90000UL
+#define PROXIMITY_PAIR_WINDOW_SECONDS (PROXIMITY_PAIR_WINDOW_MS / 1000UL)
+// Let the browser read the OK reply before the firmware stops pairing and
+// sends the acknowledgement heartbeat.
+#define PROXIMITY_RESPONSE_GRACE_MS 500UL
 #define PROXIMITY_SCAN_WINDOW_MS 600UL
 #define PROXIMITY_SCAN_REST_MS 150UL
-#define PROXIMITY_RSSI_SAMPLES 4
-#define PROXIMITY_MAX_TRACKED 12
+#define PROXIMITY_RSSI_SAMPLES 1
+#define PROXIMITY_RSSI_CONFIRM 1
+#define PROXIMITY_OUT_OF_RANGE_MS 3000UL
+// Restart the scan periodically so NimBLE frees old rotating-address entries
+// instead of keeping every unique advertiser in RAM forever.
+#define PROXIMITY_SCAN_RESTART_MS 30000UL
+// Trimmed capacity keeps heap free for the TLS handshake (about 40 KB needed).
+// 64 peers and 64 RPA cache entries are enough for a large door installation.
+#ifndef PROXIMITY_MAX_TRACKED
+#define PROXIMITY_MAX_TRACKED 64
+#endif
 #define PROXIMITY_FORGET_MS 4000UL
+#ifndef MAX_PROXIMITY_PEERS
+#define MAX_PROXIMITY_PEERS 64
+#endif
+#define PROXIMITY_RESOLVE_CACHE_SIZE 64
+#define PROXIMITY_RESOLVE_CACHE_MS 60000UL
+// Short negative cache only. It stops repeated AES work for unknown phones
+// without delaying a real match for long.
+#define PROXIMITY_RESOLVE_NEGATIVE_MS 1000UL
+#define PROXIMITY_NEGATIVE_CACHE_SIZE 32
+#define PROXIMITY_ID_CHARS 12
+#define PROXIMITY_ID_BUF (PROXIMITY_ID_CHARS + 1)
+#define PROXIMITY_BOND_LIST_MAX 32
+// A TLS handshake needs contiguous internal RAM, not just a large total heap.
+// Skip the attempt and back off when either value is below this safety floor.
+#define HEARTBEAT_MIN_FREE_HEAP 48000UL
+// Wait briefly after pausing BLE scan for this contiguous block target.
+#define HEARTBEAT_MIN_LARGEST_BLOCK 40000UL
+// Compact TLS buffers fit above this hard floor if the target takes too long.
+#define HEARTBEAT_HARD_MIN_LARGEST_BLOCK 36000UL
+#define HEARTBEAT_HEAP_WAIT_MS 1200UL
+#ifndef PROXIMITY_UNLOCK_QUEUE_SIZE
+#define PROXIMITY_UNLOCK_QUEUE_SIZE 8
+#endif
+#define PROXIMITY_BOND_WAIT_MS 20000UL
+#define PROXIMITY_PAIR_KEEPALIVE_MS 15000UL
+// Keep the pairing link fast and stable during GATT discovery.
+#define PROXIMITY_CONN_MIN_INTERVAL 12
+#define PROXIMITY_CONN_MAX_INTERVAL 24
+#define PROXIMITY_CONN_LATENCY 0
+#define PROXIMITY_CONN_TIMEOUT 600
+#define PROXIMITY_CONN_PARAM_DELAY_MS 250UL
+#define PROXIMITY_PREFERRED_MTU 247
+#define PROXIMITY_SERVICE_UUID "12345678-1234-1234-1234-1234567890AB"
+#define PROXIMITY_CHARACTERISTIC_UUID "12345678-1234-1234-1234-1234567890AC"
 
 #define EV_NONE 0
 #define EV_UP 1
@@ -126,8 +191,9 @@ const char wifiPassword[] = "1111111111";
 
 // =====================================================
 // SUPABASE TLS ROOT CA
-// GTS Root R4. If the server certificate issuer changes,
-// update this CA using the current trusted certificate chain.
+// Trusted CA bundle: self-signed GTS Root R4, the cross-signed GTS Root R4
+// that Supabase sends in its TLS chain, and the GlobalSign Root CA that signs
+// that cross certificate.
 // =====================================================
 static const char SUPABASE_ROOT_CA[] PROGMEM = R"EOF(
 -----BEGIN CERTIFICATE-----
@@ -142,6 +208,48 @@ xKvRHYqjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1Ud
 DgQWBBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNnADBkAjBqUFJ0
 CMRw3J5QdCHojXohw0+WbhXRIjVhLfoIN+4Zba3bssx9BzT1YBkstTTZbyACMANx
 sbqjYAuG7ZoIapVon+Kz4ZNkfF6Tpt95LY2F45TPI11xzPKwTdb+mciUqXWi4w==
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIDejCCAmKgAwIBAgIQf+UwvzMTQ77dghYQST2KGzANBgkqhkiG9w0BAQsFADBX
+MQswCQYDVQQGEwJCRTEZMBcGA1UEChMQR2xvYmFsU2lnbiBudi1zYTEQMA4GA1UE
+CxMHUm9vdCBDQTEbMBkGA1UEAxMSR2xvYmFsU2lnbiBSb290IENBMB4XDTIzMTEx
+NTAzNDMyMVoXDTI4MDEyODAwMDA0MlowRzELMAkGA1UEBhMCVVMxIjAgBgNVBAoT
+GUdvb2dsZSBUcnVzdCBTZXJ2aWNlcyBMTEMxFDASBgNVBAMTC0dUUyBSb290IFI0
+MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE83Rzp2iLYK5DuDXFgTB7S0md+8Fhzube
+Rr1r1WEYNa5A3XP3iZEwWus87oV8okB2O6nGuEfYKueSkWpz6bFyOZ8pn6KY019e
+WIZlD6GEZQbR3IvJx3PIjGov5cSr0R2Ko4H/MIH8MA4GA1UdDwEB/wQEAwIBhjAd
+BgNVHSUEFjAUBggrBgEFBQcDAQYIKwYBBQUHAwIwDwYDVR0TAQH/BAUwAwEB/zAd
+BgNVHQ4EFgQUgEzW63T/STaj1dj8tT7FavCUHYwwHwYDVR0jBBgwFoAUYHtmGkUN
+l8qJUC99BM00qP/8/UswNgYIKwYBBQUHAQEEKjAoMCYGCCsGAQUFBzAChhpodHRw
+Oi8vaS5wa2kuZ29vZy9nc3IxLmNydDAtBgNVHR8EJjAkMCKgIKAehhxodHRwOi8v
+Yy5wa2kuZ29vZy9yL2dzcjEuY3JsMBMGA1UdIAQMMAowCAYGZ4EMAQIBMA0GCSqG
+SIb3DQEBCwUAA4IBAQAYQrsPBtYDh5bjP2OBDwmkoWhIDDkic574y04tfzHpn+cJ
+odI2D4SseesQ6bDrarZ7C30ddLibZatoKiws3UL9xnELz4ct92vID24FfVbiI1hY
++SW6FoVHkNeWIP0GCbaM4C6uVdF5dTUsMVs/ZbzNnIdCp5Gxmx5ejvEau8otR/Cs
+kGN+hr/W5GvT1tMBjgWKZ1i4//emhA1JG1BbPzoLJQvyEotc03lXjTaCzv8mEbep
+8RqZ7a2CPsgRbuvTPBwcOMBBmuFeU88+FSBX6+7iP0il8b4Z0QFqIwwMHfs/L6K1
+vepuoxtGzi4CZ68zJpiq1UvSqTbFJjtbD4seiMHl
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIDdTCCAl2gAwIBAgILBAAAAAABFUtaw5QwDQYJKoZIhvcNAQEFBQAwVzELMAkG
+A1UEBhMCQkUxGTAXBgNVBAoTEEdsb2JhbFNpZ24gbnYtc2ExEDAOBgNVBAsTB1Jv
+b3QgQ0ExGzAZBgNVBAMTEkdsb2JhbFNpZ24gUm9vdCBDQTAeFw05ODA5MDExMjAw
+MDBaFw0yODAxMjgxMjAwMDBaMFcxCzAJBgNVBAYTAkJFMRkwFwYDVQQKExBHbG9i
+YWxTaWduIG52LXNhMRAwDgYDVQQLEwdSb290IENBMRswGQYDVQQDExJHbG9iYWxT
+aWduIFJvb3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDaDuaZ
+jc6j40+Kfvvxi4Mla+pIH/EqsLmVEQS98GPR4mdmzxzdzxtIK+6NiY6arymAZavp
+xy0Sy6scTHAHoT0KMM0VjU/43dSMUBUc71DuxC73/OlS8pF94G3VNTCOXkNz8kHp
+1Wrjsok6Vjk4bwY8iGlbKk3Fp1S4bInMm/k8yuX9ifUSPJJ4ltbcdG6TRGHRjcdG
+snUOhugZitVtbNV4FpWi6cgKOOvyJBNPc1STE4U6G7weNLWLBYy5d4ux2x8gkasJ
+U26Qzns3dLlwR5EiUWMWea6xrkEmCMgZK9FGqkjWZCrXgzT/LCrBbBlDSgeF59N8
+9iFo7+ryUp9/k5DPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8E
+BTADAQH/MB0GA1UdDgQWBBRge2YaRQ2XyolQL30EzTSo//z9SzANBgkqhkiG9w0B
+AQUFAAOCAQEA1nPnfE920I2/7LqivjTFKDK1fPxsnCwrvQmeU79rXqoRSLblCKOz
+yj1hTdNGCbM+w6DjY1Ub8rrvrTnhQ7k4o+YviiY776BQVvnGCv04zcQLcFGUl5gE
+38NflNUVyRRBnMRddWQVDf9VMOyGj/8N7yy5Y0b2qvzfvGn9LhJIZJrglfCm7ymP
+AbEVtQwdpf5pLGkkeB6zpxxxYu7KyJesF12KwvhHhm4qxFYxldBniYUr+WymXUad
+DKqC5JlR3XC321Y9YeRq4VzW9v493kHMB65jUr9TU/Qr6cf9tveCX4XSQRjbgbME
+HMUfpIBvFSDJ3gyICh3WZlXi/EjJKSZp4A==
 -----END CERTIFICATE-----
 )EOF";
 
@@ -209,6 +317,30 @@ unsigned long lastHeartbeatAttempt = 0;
 bool heartbeatNow = false;
 bool wasWiFiConnected = false;
 bool ntpStarted = false;
+// NTP and retry state for Supabase. TLS needs a valid clock and enough
+// contiguous heap; failed requests back off instead of looping every 250 ms.
+bool ntpClockReadyLogged = false;
+unsigned long lastNtpAttemptAt = 0;
+const unsigned long HEARTBEAT_BACKOFF_MIN_MS = 1000UL;
+const unsigned long HEARTBEAT_BACKOFF_MAX_MS = 30000UL;
+unsigned long heartbeatBackoffMs = 0;
+unsigned long heartbeatNextAttemptAt = 0;
+int heartbeatFailureCount = 0;
+bool heartbeatOfflineReported = false;
+unsigned long lastClockWaitLogAt = 0;
+// The BLE scanner pauses during the TLS handshake so mbedTLS gets more
+// contiguous heap and the scan loop never competes with the handshake.
+volatile bool proximityScanPauseRequested = false;
+volatile bool proximityScanPaused = false;
+volatile bool proximityBondMergeRequested = false;
+// Last heartbeat failure details, copied to the main loop for rate-limited logs.
+int heartbeatLastTlsError = 0;
+uint32_t heartbeatLastFreeHeap = 0;
+uint32_t heartbeatLastLargestBlock = 0;
+bool heartbeatLastHeapGuardSkipped = false;
+bool heartbeatLastHeapBelowTarget = false;
+unsigned long lastHeartbeatDiagLogAt = 0;
+unsigned long lastProximityBondSyncAt = 0;
 
 // Standby shows a tiny Wi-Fi marker in its top corner. The last drawn state is
 // kept so the screen is redrawn only when the connection state changes.
@@ -222,21 +354,63 @@ bool partyMode = false;
 // and flags that cross tasks are protected by proximityMutex.
 SemaphoreHandle_t proximityMutex = nullptr;
 String activeProximityIds = "";
+// Disabled phones are kept out of local/offline unlocks even without a policy beat.
+String disabledProximityIds = "";
+// Freshly paired phones are usable locally at once. Keep each one active until
+// the server policy includes it, disables it, or it is deleted. Stored as CSV
+// in NVS so several newly paired phones survive a reboot or HTTPS outage.
+String proximityLocalPendingIds = "";
 int proximityRssiThreshold = PROXIMITY_RSSI_THRESHOLD;
 unsigned long proximityCooldownMs = PROXIMITY_COOLDOWN_MS;
-unsigned long proximityCooldownUntil = 0;
-bool proximityUnlockPending = false;
-String proximityUnlockId = "";
+char proximityUnlockQueue[PROXIMITY_UNLOCK_QUEUE_SIZE][PROXIMITY_ID_BUF];
+int proximityUnlockHead = 0;
+int proximityUnlockTail = 0;
+int proximityUnlockCount = 0;
 BLEServer *proximityBleServer = nullptr;
 BLEAdvertising *proximityAdvertising = nullptr;
-bool proximityBleReady = false;
-bool proximityPairingActive = false;
-bool proximityPairDetected = false;
+volatile bool proximityBleReady = false;
+volatile bool proximityPairingActive = false;
+volatile bool proximityPairDetected = false;
 String proximityPairAddress = "";
 String proximityPairIrk = "";
+unsigned long proximityPairDetectedAt = 0;
 String proximityPeerAddress = "";
 String proximityPairCode = "";
 BLECharacteristic *proximityCharacteristic = nullptr;
+// NimBLE: bonding is requested from the main loop after the browser writes the
+// pairing code, not inside the NimBLE host/GATT callback.
+volatile bool proximityPairBondRequested = false;
+volatile uint16_t proximityPairConnHandle = 0;
+volatile bool proximityPairLinkConnected = false;
+volatile bool proximityPairSecurityDone = false;
+String proximityPairReply = "WAITING";
+unsigned long proximityPairLastSecurityLogAt = 0;
+volatile bool proximityPairConnParamsRequested = false;
+volatile unsigned long proximityPairConnectedAt = 0;
+
+// Persisted phone identities. Each record maps one canonical paired identity to
+// its long-term Identity Resolving Key (IRK), so every later rotating RPA of
+// that phone resolves to the same peer. Stored in NVS next to the other
+// doorlock keys; proxPeers from older firmware is migrated automatically.
+struct ProximityPeerRecord {
+  char id[PROXIMITY_ID_BUF];
+  uint8_t irk[16];
+  bool hasIrk;
+};
+ProximityPeerRecord proximityPeers[MAX_PROXIMITY_PEERS];
+int proximityPeerCount = 0;
+#if defined(CONFIG_NIMBLE_ENABLED)
+struct NimbleBondEntry {
+  ble_addr_t addr;
+  uint8_t irk[16];
+  bool hasIrk;
+};
+struct NimbleBondList {
+  NimbleBondEntry entries[PROXIMITY_BOND_LIST_MAX];
+  int count;
+};
+NimbleBondList nimbleBondsCache;
+#endif
 
 // Pending device acknowledgement. Kept in RAM; if power is lost before ACK,
 // the server-side command expires safely and is never replayed to the relay.
@@ -268,6 +442,10 @@ struct RemoteEnrollJob {
   unsigned long phaseAt = 0;
   unsigned long lastKeepaliveAt = 0;
   unsigned long lastSensorPoll = 0;
+  unsigned long lastBondPollAt = 0;
+  bool bondFound = false;
+  String bondCanonical = "";
+  String bondIrk = "";
   int templateId = 0;
 };
 RemoteEnrollPhase remoteEnrollPhase = RE_IDLE;
@@ -334,6 +512,7 @@ void queueLocalAccessEvent(const String &credentialType, const String &reference
 
 String accessEventsJson() {
   String out = "[";
+  out.reserve(64 + localAccessEventCount * 128);
   for (int i = 0; i < localAccessEventCount; i++) {
     if (i > 0) out += ",";
     LocalAccessEvent &event = localAccessEvents[i];
@@ -357,12 +536,26 @@ void failRemoteEnrollment(const String &errorCode);
 void cancelRemoteEnrollment();
 void applyAccessPolicy(const String &responseBody);
 String normalizeBleId(const String &value);
+bool proximityIdActive(const char *id);
 void startProximityPairingMode(const String &pairCode = "");
 void stopProximityPairingMode();
+void serviceProximityBonding();
+void startProximityAdvertising(const char *reason);
+void serviceProximityPairing();
+bool proximityBleLinkActive();
 String proximityDisplayName(const String &id);
+void syncProximityPolicy(const String &activeCsv, const String &disabledCsv, const String &irkCsv);
+void clearProximityResolveCache();
+void logProximityPeerTable(const char *tag);
+void logProximityBondStore(const char *tag);
+int mergeProximityBondIrks(const char *tag);
+void upsertProximityPeer(const String &id, const String &irk, bool persist);
+void removeProximityPeer(const String &id, bool persist);
+void clearProximityPeers(bool persist);
 String executeCredentialDelete(const String &commandType, const String &uid, int templateId);
 String cardsInventory();
 String fingerprintsInventory();
+String proximityInventory();
 void addFingerprintInventory(int id);
 void removeFingerprintInventory(int id);
 String compactUid(const String &uid);
@@ -443,6 +636,7 @@ void reportSinricState(bool state) {
 }
 
 bool sinricCredentialsConfigured() {
+  if (!SINRIC_PRO_ENABLED) return false;
   return String(SINRIC_APP_KEY) != "YOUR_SINRIC_APP_KEY" &&
          String(SINRIC_APP_SECRET) != "YOUR_SINRIC_APP_SECRET" &&
          String(SINRIC_SWITCH_ID) != "YOUR_SINRIC_SWITCH_ID";
@@ -466,9 +660,11 @@ bool heartbeatCredentialsConfigured() {
 }
 
 bool supabaseClockReady() {
-  if (!ntpStarted) {
+  unsigned long now = millis();
+  if (!ntpStarted || lastNtpAttemptAt == 0 || now - lastNtpAttemptAt >= 30000UL) {
     configTime(0, 0, "pool.ntp.org", "time.google.com");
     ntpStarted = true;
+    lastNtpAttemptAt = now;
   }
   // TLS certificate validation requires a real clock for certificate dates.
   return time(nullptr) > 1760000000;
@@ -482,10 +678,22 @@ String jsonStringField(const String &json, const char *field) {
   if (keyAt < 0) return "";
   int colonAt = json.indexOf(':', keyAt + marker.length());
   if (colonAt < 0) return "";
-  int quoteAt = json.indexOf('"', colonAt + 1);
-  if (quoteAt < 0) return "";
-  int endAt = json.indexOf('"', quoteAt + 1);
-  if (endAt < 0) return "";
+  int quoteAt = colonAt + 1;
+  while (quoteAt < (int)json.length() &&
+         (json[quoteAt] == ' ' || json[quoteAt] == '\t' || json[quoteAt] == '\r' || json[quoteAt] == '\n')) {
+    quoteAt++;
+  }
+  // A null, number, boolean, array or object is not a string value. The old
+  // reader jumped to the next quote and returned the next key name (for example
+  // "uid": null returned "bleAddress"), so proximity deletes used the wrong UID.
+  if (quoteAt >= (int)json.length() || json[quoteAt] != '"') return "";
+  int endAt = quoteAt + 1;
+  while (endAt < (int)json.length()) {
+    if (json[endAt] == '\\') { endAt += 2; continue; }
+    if (json[endAt] == '"') break;
+    endAt++;
+  }
+  if (endAt >= (int)json.length()) return "";
   return json.substring(quoteAt + 1, endAt);
 }
 
@@ -826,8 +1034,11 @@ void processHeartbeatResponse(const String &responseBody) {
   }
 }
 
-String buildHeartbeatPayload() {
-  String payload = "{\"deviceId\":\"" + String(DEVICE_ID) +
+void buildHeartbeatPayload(String &payload) {
+  // Reuse one buffer across beats instead of allocating a new String each time.
+  payload = "";
+  payload.reserve(2048);
+  payload += "{\"deviceId\":\"" + String(DEVICE_ID) +
                    "\",\"firmwareVersion\":\"" + String(FIRMWARE_VERSION) +
                    "\",\"lockState\":\"" + String((doorUnlocked || partyMode) ? "unlocked" : "locked") +
                    "\",\"ipAddress\":\"" + WiFi.localIP().toString() + "\"";
@@ -866,42 +1077,147 @@ String buildHeartbeatPayload() {
   // Published so the dashboard can import credentials enrolled locally while
   // the controller was offline. Fingerprint templates never leave the sensor.
   payload += ",\"inventory\":{\"cards\":\"" + cardsInventory() +
-             "\",\"fingerprints\":\"" + fingerprintsInventory() + "\"}";
+             "\",\"fingerprints\":\"" + fingerprintsInventory() +
+             "\",\"proximity\":\"" + proximityInventory() + "\"}";
   payload += ",\"accessEvents\":" + accessEventsJson();
   accessEventsInFlight = localAccessEventCount;
   payload += "}";
-  return payload;
+}
+
+void pauseProximityScanForTls() {
+  if (!proximityBleReady) return;
+  proximityScanPauseRequested = true;
+  unsigned long started = millis();
+  while (!proximityScanPaused && proximityBleReady && millis() - started < 800UL) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  // Let NimBLE release scan results and radio buffers before TLS allocates.
+  vTaskDelay(pdMS_TO_TICKS(60));
+}
+
+void releaseProximityScanPause() {
+  proximityScanPauseRequested = false;
 }
 
 int performHeartbeatRequest(const String &payload, String &responseBody) {
-  HTTPClient http;
-  // A dead reused session must not stall the poll for five seconds: the next
-  // unlock would wait behind it. The read timeout stays long because the edge
-  // function does its own database work before it answers.
-  http.setConnectTimeout(3000);
-  http.setTimeout(5000);
-  // Keep the TLS session open between beats. A new handshake on every 250 ms
-  // poll cost most of the tap-to-relay delay, so reuse the session instead.
-  http.setReuse(true);
-  supabaseTlsClient.setCACert(SUPABASE_ROOT_CA);
+  responseBody = "";
+  heartbeatLastHeapGuardSkipped = false;
+  heartbeatLastHeapBelowTarget = false;
+  bool pausedForTls = false;
+  bool skippedForHeap = false;
+  int finalCode = -1;
+  int finalTlsError = 0;
+  uint32_t finalFreeHeap = 0;
+  uint32_t finalLargestBlock = 0;
 
-  if (!http.begin(supabaseTlsClient, SUPABASE_HEARTBEAT_URL)) {
-    Serial.println("SUPABASE: HTTPS initialization failed.");
-    supabaseTlsClient.stop();
-    return -1;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    bool needHandshake = !supabaseTlsClient.connected();
+    if (needHandshake) {
+      if (!pausedForTls) {
+        pauseProximityScanForTls();
+        pausedForTls = true;
+      }
+      // With the scan paused, wait briefly for freed scan/chatter buffers to
+      // coalesce into one contiguous block. Stop early once the target is met.
+      unsigned long waitStart = millis();
+      for (;;) {
+        finalFreeHeap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        finalLargestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (finalFreeHeap >= HEARTBEAT_MIN_FREE_HEAP &&
+            finalLargestBlock >= HEARTBEAT_MIN_LARGEST_BLOCK) break;
+        if (millis() - waitStart >= HEARTBEAT_HEAP_WAIT_MS) break;
+        vTaskDelay(pdMS_TO_TICKS(25));
+      }
+      if (finalFreeHeap < HEARTBEAT_MIN_FREE_HEAP ||
+          finalLargestBlock < HEARTBEAT_HARD_MIN_LARGEST_BLOCK) {
+        // -32512 (MBEDTLS_ERR_SSL_ALLOC_FAILED) is avoided by not starting TLS
+        // until both total free heap and the largest contiguous block are safe.
+        skippedForHeap = true;
+        supabaseTlsClient.stop();
+        break;
+      }
+      if (finalFreeHeap < HEARTBEAT_MIN_FREE_HEAP ||
+          finalLargestBlock < HEARTBEAT_MIN_LARGEST_BLOCK) {
+        static unsigned long lastBelowTargetLogAt = 0;
+        unsigned long now = millis();
+        if (lastBelowTargetLogAt == 0 || now - lastBelowTargetLogAt >= 5000UL) {
+          lastBelowTargetLogAt = now;
+          Serial.printf("SUPABASE: TLS heap below target (heap=%lu largest=%lu target=%lu); trying with floor %lu.\n",
+                        (unsigned long)finalFreeHeap, (unsigned long)finalLargestBlock,
+                        (unsigned long)HEARTBEAT_MIN_LARGEST_BLOCK,
+                        (unsigned long)HEARTBEAT_HARD_MIN_LARGEST_BLOCK);
+        }
+      }
+      if (attempt > 0) vTaskDelay(pdMS_TO_TICKS(200));
+    }
+
+    HTTPClient http;
+    // A dead reused session must not stall the poll: the next unlock would
+    // wait behind it. The read timeout stays long because the edge function
+    // does its own database work before it answers.
+    http.setConnectTimeout(4000);
+    http.setTimeout(6000);
+    // Keep the TLS session open between beats so the 250 ms poll does not pay
+    // for a new handshake every time.
+    http.setReuse(true);
+
+    if (!http.begin(supabaseTlsClient, SUPABASE_HEARTBEAT_URL)) {
+      finalCode = -1;
+      supabaseTlsClient.stop();
+      if (attempt == 0) {
+        vTaskDelay(pdMS_TO_TICKS(150));
+        continue;
+      }
+      break;
+    }
+
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("apikey", SUPABASE_PUBLISHABLE_KEY);
+    http.addHeader("x-device-token", DEVICE_TOKEN);
+
+    int httpCode = http.POST(payload);
+    int tlsError = 0;
+    if (httpCode > 0) {
+      responseBody = http.getString();
+    } else {
+      char tlsText[96] = {0};
+      tlsError = supabaseTlsClient.lastError(tlsText, sizeof(tlsText));
+      Serial.printf("SUPABASE: HTTPS attempt %d failed code=%d tls_error=%d (%s) reused=%d\n",
+                    attempt + 1, httpCode, tlsError, tlsText,
+                    needHandshake ? 0 : 1);
+    }
+    http.end();
+    // A reused session the server already closed fails fast. Drop it so the
+    // retry opens a clean TLS session instead of repeating the same error.
+    if (httpCode <= 0) supabaseTlsClient.stop();
+    finalCode = httpCode;
+    finalTlsError = tlsError;
+    finalFreeHeap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    finalLargestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (httpCode > 0) break;
+    if (attempt == 0) {
+      vTaskDelay(pdMS_TO_TICKS(150));
+      continue;
+    }
   }
 
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("apikey", SUPABASE_PUBLISHABLE_KEY);
-  http.addHeader("x-device-token", DEVICE_TOKEN);
+  heartbeatLastTlsError = finalTlsError;
+  heartbeatLastFreeHeap = finalFreeHeap;
+  heartbeatLastLargestBlock = finalLargestBlock;
+  heartbeatLastHeapGuardSkipped = skippedForHeap;
+  if (pausedForTls) releaseProximityScanPause();
+  return finalCode;
+}
 
-  int httpCode = http.POST(payload);
-  if (httpCode > 0) responseBody = http.getString();
-  http.end();
-  // A reused session the server already closed fails fast. Drop it so the next
-  // poll opens a clean session instead of repeating the same error.
-  if (httpCode <= 0) supabaseTlsClient.stop();
-  return httpCode;
+String supabaseHostIpText() {
+  static IPAddress cached;
+  static unsigned long cachedAt = 0;
+  static bool cachedOk = false;
+  if (!cachedOk || millis() - cachedAt >= 30000UL) {
+    cachedOk = WiFi.hostByName(SUPABASE_HOST, cached);
+    cachedAt = millis();
+  }
+  return cachedOk ? cached.toString() : String("dns-failed");
 }
 
 void heartbeatNetworkTask(void *parameter) {
@@ -909,16 +1225,13 @@ void heartbeatNetworkTask(void *parameter) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
-    String payload;
-    xSemaphoreTake(heartbeatMutex, portMAX_DELAY);
-    payload = heartbeatRequestPayload;
-    xSemaphoreGive(heartbeatMutex);
-
+    // The main loop does not change heartbeatRequestPayload while
+    // heartbeatInFlight is true, so use it directly without a second copy.
     String response;
-    int code = performHeartbeatRequest(payload, response);
+    int code = performHeartbeatRequest(heartbeatRequestPayload, response);
 
     xSemaphoreTake(heartbeatMutex, portMAX_DELAY);
-    heartbeatResponseBody = response;
+    heartbeatResponseBody = std::move(response);
     heartbeatResponseCode = code;
     heartbeatResponseReady = true;
     heartbeatInFlight = false;
@@ -933,9 +1246,10 @@ void serviceHeartbeatNetwork() {
 
   xSemaphoreTake(heartbeatMutex, portMAX_DELAY);
   if (heartbeatResponseReady) {
-    response = heartbeatResponseBody;
+    // Move the response out and free its buffer before the next TLS attempt.
+    response = std::move(heartbeatResponseBody);
+    heartbeatResponseBody = String();
     code = heartbeatResponseCode;
-    heartbeatResponseBody = "";
     heartbeatResponseReady = false;
     ready = true;
   }
@@ -944,6 +1258,14 @@ void serviceHeartbeatNetwork() {
   if (!ready) return;
   Serial.printf("SUPABASE HEARTBEAT HTTP: %d\n", code);
   if (code > 0) {
+    // Any valid HTTP response clears the network backoff, including a 4xx/5xx.
+    heartbeatBackoffMs = 0;
+    heartbeatFailureCount = 0;
+    heartbeatNextAttemptAt = 0;
+    heartbeatOfflineReported = false;
+    Serial.printf("SUPABASE: HTTP %d heap=%lu largest=%lu\n",
+                  code, (unsigned long)heartbeatLastFreeHeap,
+                  (unsigned long)heartbeatLastLargestBlock);
     Serial.println(response);
     if (code == 200) {
       Serial.println("SUPABASE: Heartbeat accepted.");
@@ -961,6 +1283,43 @@ void serviceHeartbeatNetwork() {
       processHeartbeatResponse(response);
     }
   } else {
+    heartbeatFailureCount++;
+    if (heartbeatBackoffMs < HEARTBEAT_BACKOFF_MIN_MS) {
+      heartbeatBackoffMs = HEARTBEAT_BACKOFF_MIN_MS;
+    } else if (heartbeatBackoffMs < HEARTBEAT_BACKOFF_MAX_MS) {
+      heartbeatBackoffMs *= 2UL;
+      if (heartbeatBackoffMs > HEARTBEAT_BACKOFF_MAX_MS) {
+        heartbeatBackoffMs = HEARTBEAT_BACKOFF_MAX_MS;
+      }
+    }
+    unsigned long now = millis();
+    heartbeatNextAttemptAt = now + heartbeatBackoffMs;
+    if (lastHeartbeatDiagLogAt == 0 || now - lastHeartbeatDiagLogAt >= 1000UL) {
+      lastHeartbeatDiagLogAt = now;
+      char tlsText[96] = "none";
+      if (heartbeatLastTlsError != 0) {
+        mbedtls_strerror(heartbeatLastTlsError, tlsText, sizeof(tlsText));
+      }
+      String targetIp = supabaseHostIpText();
+      if (heartbeatLastHeapGuardSkipped) {
+        Serial.printf("SUPABASE: TLS deferred (low heap) heap=%lu largest=%lu need=%lu/%lu ip=%s target=%s epoch=%ld retry=%lu ms failures=%d\n",
+                      (unsigned long)heartbeatLastFreeHeap,
+                      (unsigned long)heartbeatLastLargestBlock,
+                      (unsigned long)HEARTBEAT_MIN_FREE_HEAP,
+                      (unsigned long)HEARTBEAT_MIN_LARGEST_BLOCK,
+                      WiFi.localIP().toString().c_str(), targetIp.c_str(),
+                      (long)time(nullptr),
+                      heartbeatBackoffMs, heartbeatFailureCount);
+      } else {
+        Serial.printf("SUPABASE: HTTPS failed code=%d tls_error=%d (%s) heap=%lu largest=%lu ip=%s target=%s epoch=%ld retry=%lu ms failures=%d\n",
+                      code, heartbeatLastTlsError, tlsText,
+                      (unsigned long)heartbeatLastFreeHeap,
+                      (unsigned long)heartbeatLastLargestBlock,
+                      WiFi.localIP().toString().c_str(), targetIp.c_str(),
+                      (long)time(nullptr),
+                      heartbeatBackoffMs, heartbeatFailureCount);
+      }
+    }
     Serial.println("SUPABASE: HTTPS request failed; local access continues.");
   }
 }
@@ -968,6 +1327,10 @@ void serviceHeartbeatNetwork() {
 void sendSupabaseHeartbeat() {
   if (WiFi.status() != WL_CONNECTED || heartbeatTaskHandle == nullptr) return;
   if (heartbeatInFlight || heartbeatResponseReady) return;
+  // Do not start a TLS handshake while a pairing phone is connected; the
+  // radio and heap are needed for the GATT link and bonding.
+  if (proximityPairingActive && proximityBleLinkActive() && !pendingRemoteAck.active) return;
+  if ((long)(millis() - heartbeatNextAttemptAt) < 0) return;
 
   if (!heartbeatCredentialsConfigured()) {
     Serial.println("SUPABASE: Fill DEVICE_TOKEN and SUPABASE_PUBLISHABLE_KEY at top of sketch.");
@@ -975,12 +1338,22 @@ void sendSupabaseHeartbeat() {
   }
 
   if (!supabaseClockReady()) {
-    Serial.println("SUPABASE: Waiting for NTP clock before HTTPS heartbeat.");
+    unsigned long now = millis();
+    if (lastClockWaitLogAt == 0 || now - lastClockWaitLogAt >= 5000UL) {
+      lastClockWaitLogAt = now;
+      Serial.printf("SUPABASE: Waiting for NTP clock before HTTPS heartbeat (heap=%lu largest=%lu).\n",
+                    (unsigned long)ESP.getFreeHeap(),
+                    (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
     return;
+  }
+  if (!ntpClockReadyLogged) {
+    ntpClockReadyLogged = true;
+    Serial.println("SUPABASE: NTP clock ready.");
   }
 
   xSemaphoreTake(heartbeatMutex, portMAX_DELAY);
-  heartbeatRequestPayload = buildHeartbeatPayload();
+  buildHeartbeatPayload(heartbeatRequestPayload);
   heartbeatInFlight = true;
   xSemaphoreGive(heartbeatMutex);
   xTaskNotifyGive(heartbeatTaskHandle);
@@ -1488,6 +1861,48 @@ String normalizeBleId(const String &value) {
   return out;
 }
 
+// Fixed-buffer normalisers for the scan path and the peer table. They never
+// allocate heap memory, so BLE advertisements cannot fragment the TLS heap.
+bool normalizeBleIdCharsToBuf(const char *value, char *out, size_t outSize) {
+  if (out == nullptr || outSize < 2 || value == nullptr) return false;
+  size_t used = 0;
+  for (const char *p = value; *p; p++) {
+    char c = *p;
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+      if (c >= 'a' && c <= 'z') c = c - 'a' + 'A';
+      if (used + 1 >= outSize) return false;
+      out[used++] = c;
+    }
+  }
+  out[used] = '\0';
+  return used >= 4;
+}
+
+bool normalizeBleIdToBuf(const String &value, char *out, size_t outSize) {
+  return normalizeBleIdCharsToBuf(value.c_str(), out, outSize);
+}
+
+// CSV membership for a fixed ID without building a temporary String.
+bool csvHasFixed(const String &csv, const char *value) {
+  if (csv.length() == 0 || value == nullptr || value[0] == '\0') return false;
+  size_t valueLen = strlen(value);
+  int start = 0;
+  while (start < (int)csv.length()) {
+    int comma = csv.indexOf(',', start);
+    int end = comma < 0 ? (int)csv.length() : comma;
+    if (end - start == (int)valueLen) {
+      bool same = true;
+      for (size_t k = 0; k < valueLen; k++) {
+        if (csv.charAt(start + k) != value[k]) { same = false; break; }
+      }
+      if (same) return true;
+    }
+    if (comma < 0) break;
+    start = comma + 1;
+  }
+  return false;
+}
+
 String normalizeBleIdCsv(const String &csv) {
   String out = "";
   int start = 0;
@@ -1650,17 +2065,19 @@ void applyAccessPolicy(const String &responseBody) {
   // list ("policy refused card missing from allow-list") until a restart.
   syncAllowedCards(compactUidCsv(jsonStringField(policy, "allowedCards")));
 
-  // Only active proximity phones are sent by the backend. Revoked and
-  // unregistered phones are absent, so the BLE scanner ignores them.
-  String proximityCsv = normalizeBleIdCsv(jsonStringField(policy, "activeProximity"));
-  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
-  activeProximityIds = proximityCsv;
-  if (proximityMutex) xSemaphoreGive(proximityMutex);
-  if (prefsReady) prefs.putString("proxPeers", proximityCsv);
+  // Active phones may unlock. Disabled phones stay in the peer table so their
+  // rotating RPA still resolves to a known identity (and is refused, not logged
+  // as an unknown device). Persisted IRKs arrive with every policy so a reset
+  // NVS or reflashed controller recovers RPA resolution without re-pairing.
+  String activeProximity = jsonStringField(policy, "activeProximity");
+  String disabledProximity = jsonStringField(policy, "disabledProximity");
+  String proximityIrks = jsonStringField(policy, "proximityIrks");
+  syncProximityPolicy(activeProximity, disabledProximity, proximityIrks);
 }
 
 String cardsInventory() {
   String out = "";
+  out.reserve(64);
   int count = cardCount();
   for (int i = 0; i < count; i++) {
     String clean = compactUid(cardAt(i));
@@ -1673,10 +2090,33 @@ String cardsInventory() {
 
 String fingerprintsInventory() {
   String out = "";
+  out.reserve(64 + fingerprintIDCount * 4);
   for (int i = 0; i < fingerprintIDCount; i++) {
     if (out.length() > 0) out += ",";
     out += String(fingerprintIDs[i]);
   }
+  return out;
+}
+
+// Published on every heartbeat so the website can list and back up phones that
+// were paired before the credential row was saved, and can recover missing
+// IRKs after a reset. Format: ID=IRK,ID=IRK (IRK omitted when unavailable).
+String proximityInventory() {
+  String out = "";
+  lockProximity();
+  out.reserve(proximityPeerCount * 46);
+  for (int i = 0; i < proximityPeerCount; i++) {
+    if (proximityPeers[i].id[0] == '\0') continue;
+    if (out.length() > 0) out += ",";
+    out += proximityPeers[i].id;
+    out += "=";
+    if (proximityPeers[i].hasIrk) {
+      char hex[33];
+      irkBytesToHex(proximityPeers[i].irk, hex);
+      out += hex;
+    }
+  }
+  unlockProximity();
   return out;
 }
 
@@ -1721,11 +2161,19 @@ void clearAllCards() {
 // on success, otherwise the error code reported to the website.
 String executeCredentialDelete(const String &commandType, const String &uid, int templateId) {
   if (commandType == "delete-proximity" || commandType == "clear-proximity") {
-    // The heartbeat policy sync removes revoked/deleted phones from the active
-    // scanner list. Clear the cached name so a re-pair uses the new label.
-    if (commandType == "delete-proximity" && prefsReady) {
-      String key = nameKey("prox", uid);
-      prefs.remove(key.c_str());
+    // Remove the persisted identity + IRK and its BLE bond so a deleted phone
+    // stops resolving, and clear the cached label so a re-pair uses the new one.
+    if (commandType == "delete-proximity") {
+      String clean = normalizeBleId(uid);
+      if (clean.length() >= 4) {
+        if (prefsReady) {
+          String key = nameKey("prox", clean);
+          prefs.remove(key.c_str());
+        }
+        removeProximityPeer(clean, true);
+      }
+    } else {
+      clearProximityPeers(true);
     }
     heartbeatNow = true;
     homeRestoreAt = millis() + 1500UL;
@@ -1962,14 +2410,743 @@ String formatBleAddress(const uint8_t *addr) {
   return String(buffer);
 }
 
+#if defined(CONFIG_NIMBLE_ENABLED)
+// NimBLE stores BLE addresses least-significant byte first. Print them in the
+// usual AA:BB:CC:DD:EE:FF display order used by the website and NVS.
+String formatNimbleAddress(const ble_addr_t &addr) {
+  char buffer[18];
+  snprintf(buffer, sizeof(buffer), "%02X:%02X:%02X:%02X:%02X:%02X",
+           addr.val[5], addr.val[4], addr.val[3], addr.val[2], addr.val[1], addr.val[0]);
+  return String(buffer);
+}
+#endif
+
+void lockProximity() {
+  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+}
+
+void unlockProximity() {
+  if (proximityMutex) xSemaphoreGive(proximityMutex);
+}
+
+bool parseHexBytes(const String &hex, uint8_t *out, int byteCount) {
+  if ((int)hex.length() != byteCount * 2) return false;
+  for (int i = 0; i < byteCount; i++) {
+    int hi = hex.charAt(i * 2);
+    int lo = hex.charAt(i * 2 + 1);
+    int hv = (hi >= '0' && hi <= '9') ? hi - '0' : (hi >= 'A' && hi <= 'F') ? hi - 'A' + 10 :
+             (hi >= 'a' && hi <= 'f') ? hi - 'a' + 10 : -1;
+    int lv = (lo >= '0' && lo <= '9') ? lo - '0' : (lo >= 'A' && lo <= 'F') ? lo - 'A' + 10 :
+             (lo >= 'a' && lo <= 'f') ? lo - 'a' + 10 : -1;
+    if (hv < 0 || lv < 0) return false;
+    out[i] = (uint8_t)((hv << 4) | lv);
+  }
+  return true;
+}
+
+String normalizeIrkHex(const String &value) {
+  String out = "";
+  for (size_t i = 0; i < value.length(); i++) {
+    char c = value.charAt(i);
+    if (c >= 'a' && c <= 'f') c = c - 'a' + 'A';
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')) out += c;
+  }
+  if (out.length() != 32) return "";
+  return out;
+}
+
+// Bluedroid stores SMP keys little-endian; the hex form used by the website and
+// by the AES resolver is big-endian (the order printed by the Bluetooth spec).
+String irkBytesToHexStandard(const uint8_t raw[16]) {
+  String out = "";
+  for (int i = 15; i >= 0; i--) {
+    char buf[3];
+    snprintf(buf, sizeof(buf), "%02X", raw[i]);
+    out += buf;
+  }
+  return out;
+}
+
+bool aesRpaHash(const uint8_t key[16], const uint8_t prand[3], uint8_t hashOut[3]) {
+  uint8_t block[16] = {0};
+  uint8_t encrypted[16] = {0};
+  block[13] = prand[0];
+  block[14] = prand[1];
+  block[15] = prand[2];
+  mbedtls_aes_context aes;
+  mbedtls_aes_init(&aes);
+  int rc = mbedtls_aes_setkey_enc(&aes, key, 128);
+  if (rc == 0) rc = mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_ENCRYPT, block, encrypted);
+  mbedtls_aes_free(&aes);
+  if (rc != 0) return false;
+  hashOut[0] = encrypted[13];
+  hashOut[1] = encrypted[14];
+  hashOut[2] = encrypted[15];
+  return true;
+}
+
+// Resolves a Resolvable Private Address (RPA) against a standard hex IRK.
+// The address is the compact uppercase form (12 hex chars, display order).
+int hexNibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return -1;
+}
+
+bool parseFixedHex(const char *hex, uint8_t *out, int byteCount) {
+  if (hex == nullptr || out == nullptr) return false;
+  if ((int)strlen(hex) != byteCount * 2) return false;
+  for (int i = 0; i < byteCount; i++) {
+    int hi = hexNibble(hex[i * 2]);
+    int lo = hexNibble(hex[i * 2 + 1]);
+    if (hi < 0 || lo < 0) return false;
+    out[i] = (uint8_t)((hi << 4) | lo);
+  }
+  return true;
+}
+
+// Checks one address byte order. An RPA has the top 2 bits of its most
+// significant octet set to 01, prand in the top 3 bytes and hash in the low 3.
+bool rpaMatchesIrkOrdered(const uint8_t addr[6], const uint8_t key[16]) {
+  if ((addr[0] & 0xC0) != 0x40) return false;
+  uint8_t prand[3] = {addr[0], addr[1], addr[2]};
+  uint8_t hash[3] = {0, 0, 0};
+  if (aesRpaHash(key, prand, hash) && memcmp(hash, &addr[3], 3) == 0) return true;
+  // Accept the reversed key too, so either bond-store byte order can match.
+  uint8_t reversed[16];
+  for (int i = 0; i < 16; i++) reversed[i] = key[15 - i];
+  return aesRpaHash(reversed, prand, hash) && memcmp(hash, &addr[3], 3) == 0;
+}
+
+// Fixed-buffer version used by the BLE scan path. No String allocation.
+// Both address byte orders are tried so a core that reports scan addresses
+// least-significant byte first still resolves the phone's RPA.
+bool rpaMatchesIrkBytes(const char *normalizedAddr, const uint8_t key[16]) {
+  uint8_t addr[6];
+  if (!parseFixedHex(normalizedAddr, addr, 6)) return false;
+  if (rpaMatchesIrkOrdered(addr, key)) return true;
+  uint8_t rev[6];
+  for (int i = 0; i < 6; i++) rev[i] = addr[5 - i];
+  return rpaMatchesIrkOrdered(rev, key);
+}
+
+bool rpaMatchesIrk(const String &normalizedAddr, const String &irkHex) {
+  uint8_t addr[6];
+  uint8_t key[16];
+  if (!parseHexBytes(normalizedAddr, addr, 6)) return false;
+  if (!parseHexBytes(irkHex, key, 16)) return false;
+  if (rpaMatchesIrkOrdered(addr, key)) return true;
+  uint8_t rev[6];
+  for (int i = 0; i < 6; i++) rev[i] = addr[5 - i];
+  return rpaMatchesIrkOrdered(rev, key);
+}
+
+bool irkHexToBytes(const String &hex, uint8_t out[16]) {
+  String clean = normalizeIrkHex(hex);
+  if (clean.length() != 32) return false;
+  return parseHexBytes(clean, out, 16);
+}
+
+void irkBytesToHex(const uint8_t bytes[16], char out[33]) {
+  static const char digits[] = "0123456789ABCDEF";
+  for (int i = 0; i < 16; i++) {
+    out[i * 2] = digits[(bytes[i] >> 4) & 0x0F];
+    out[i * 2 + 1] = digits[bytes[i] & 0x0F];
+  }
+  out[32] = '\0';
+}
+
+#if defined(CONFIG_BLUEDROID_ENABLED)
+// Read the bonded identity address and IRK for a peer seen as any address
+// (its bond address, its static identity address, or a current RPA).
+bool readBondDetails(const String &peer, String &canonicalId, String &irkHex) {
+  int num = esp_ble_get_bond_device_num();
+  if (num <= 0) return false;
+  if (num > 32) num = 32;
+  esp_ble_bond_dev_t *list = (esp_ble_bond_dev_t *)calloc((size_t)num, sizeof(esp_ble_bond_dev_t));
+  if (!list) return false;
+  int count = num;
+  esp_err_t err = esp_ble_get_bond_device_list(&count, list);
+  if (err != ESP_OK) {
+    free(list);
+    return false;
+  }
+  String want = normalizeBleId(peer);
+  bool found = false;
+  for (int i = 0; i < count; i++) {
+    String bondAddr = formatBleAddress(list[i].bd_addr);
+    bool hasPid = (list[i].bond_key.key_mask & ESP_BLE_ID_KEY_MASK) != 0;
+    String staticAddr = hasPid ? formatBleAddress(list[i].bond_key.pid_key.static_addr) : String("");
+    String bondId = normalizeBleId(bondAddr);
+    String staticId = normalizeBleId(staticAddr);
+    if (staticId == "000000000000") staticId = "";
+    String candidateIrk = "";
+    if (hasPid) {
+      bool nonzero = false;
+      for (int k = 0; k < 16; k++) {
+        if (list[i].bond_key.pid_key.irk[k] != 0) { nonzero = true; break; }
+      }
+      if (nonzero) candidateIrk = irkBytesToHexStandard(list[i].bond_key.pid_key.irk);
+    }
+    // The connected address can be the phone's current RPA while the bond entry
+    // stores its identity address. Resolve that RPA with the stored IRK too.
+    bool matches = (bondId == want) || (staticId.length() == 12 && staticId == want) ||
+                   (candidateIrk.length() == 32 && rpaMatchesIrk(want, candidateIrk));
+    if (!matches) continue;
+    found = true;
+    canonicalId = (staticId.length() == 12) ? staticAddr : bondAddr;
+    if (candidateIrk.length() == 32) irkHex = candidateIrk;
+    break;
+  }
+  free(list);
+  return found;
+}
+
+void deleteBleBondForPeer(const String &peer) {
+  int num = esp_ble_get_bond_device_num();
+  if (num <= 0) return;
+  if (num > 32) num = 32;
+  esp_ble_bond_dev_t *list = (esp_ble_bond_dev_t *)calloc((size_t)num, sizeof(esp_ble_bond_dev_t));
+  if (!list) return;
+  int count = num;
+  if (esp_ble_get_bond_device_list(&count, list) == ESP_OK) {
+    String want = normalizeBleId(peer);
+    for (int i = 0; i < count; i++) {
+      bool hasPid = (list[i].bond_key.key_mask & ESP_BLE_ID_KEY_MASK) != 0;
+      String bondId = normalizeBleId(formatBleAddress(list[i].bd_addr));
+      String staticId = hasPid ? normalizeBleId(formatBleAddress(list[i].bond_key.pid_key.static_addr)) : "";
+      String candidateIrk = "";
+      if (hasPid) {
+        bool nonzero = false;
+        for (int k = 0; k < 16; k++) {
+          if (list[i].bond_key.pid_key.irk[k] != 0) { nonzero = true; break; }
+        }
+        if (nonzero) candidateIrk = irkBytesToHexStandard(list[i].bond_key.pid_key.irk);
+      }
+      bool matches = (bondId == want) || (staticId.length() == 12 && staticId == want) ||
+                     (candidateIrk.length() == 32 && rpaMatchesIrk(want, candidateIrk));
+      if (matches) {
+        esp_ble_remove_bond_device(list[i].bd_addr);
+      }
+    }
+  }
+  free(list);
+}
+#elif defined(CONFIG_NIMBLE_ENABLED)
+// NimBLE has no Bluedroid bond list API. Read bonded peer security records
+// from the NimBLE store instead and keep the same canonical ID + IRK format.
+// NimBLE exposes the stored peer security records through ble_store_iterate().
+// Iterating them directly avoids a second keyed lookup that can miss a record
+// when the bond was written by the NVS store backend.
+int collectNimbleBonds() {
+  memset(&nimbleBondsCache, 0, sizeof(nimbleBondsCache));
+  auto callback = [](int objType, union ble_store_value *val, void *cookie) -> int {
+    if (objType != BLE_STORE_OBJ_TYPE_PEER_SEC || val == nullptr || cookie == nullptr) return 0;
+    NimbleBondList *list = static_cast<NimbleBondList *>(cookie);
+    if (list->count >= PROXIMITY_BOND_LIST_MAX) return 1;
+    const struct ble_store_value_sec &sec = val->sec;
+    bool hasAddr = sec.peer_addr.val[0] || sec.peer_addr.val[1] || sec.peer_addr.val[2] ||
+                   sec.peer_addr.val[3] || sec.peer_addr.val[4] || sec.peer_addr.val[5];
+    if (!hasAddr) return 0;
+    NimbleBondEntry &entry = list->entries[list->count];
+    memset(&entry, 0, sizeof(entry));
+    entry.addr = sec.peer_addr;
+    if (sec.irk_present) {
+      bool nonzero = false;
+      for (int k = 0; k < 16; k++) {
+        if (sec.irk[k] != 0) { nonzero = true; break; }
+      }
+      if (nonzero) {
+        memcpy(entry.irk, sec.irk, 16);
+        entry.hasIrk = true;
+      }
+    }
+    list->count++;
+    return 0;
+  };
+  int rc = ble_store_iterate(BLE_STORE_OBJ_TYPE_PEER_SEC, callback, &nimbleBondsCache);
+  return (rc == 0 && nimbleBondsCache.count > 0) ? nimbleBondsCache.count : 0;
+}
+
+String nimbleBondIrkHex(const uint8_t irk[16], bool present) {
+  if (!present) return "";
+  bool nonzero = false;
+  for (int k = 0; k < 16; k++) {
+    if (irk[k] != 0) { nonzero = true; break; }
+  }
+  if (!nonzero) return "";
+  // NimBLE stores the over-the-air little-endian key; reverse it to the
+  // standard big-endian hex form used by the server and the AES resolver.
+  return irkBytesToHexStandard(irk);
+}
+
+bool readBondDetails(const String &peer, String &canonicalId, String &irkHex) {
+  String want = normalizeBleId(peer);
+  if (want.length() == 0) return false;
+  int count = collectNimbleBonds();
+  if (count <= 0) return false;
+  for (int i = 0; i < count; i++) {
+    String bondAddr = formatNimbleAddress(nimbleBondsCache.entries[i].addr);
+    String bondId = normalizeBleId(bondAddr);
+    String candidateIrk = nimbleBondIrkHex(nimbleBondsCache.entries[i].irk, nimbleBondsCache.entries[i].hasIrk);
+    bool matches = (bondId == want) ||
+                   (candidateIrk.length() == 32 && rpaMatchesIrk(want, candidateIrk));
+    if (!matches) continue;
+    canonicalId = bondAddr;
+    if (candidateIrk.length() == 32) irkHex = candidateIrk;
+    return true;
+  }
+  return false;
+}
+
+void deleteBleBondForPeer(const String &peer) {
+  String want = normalizeBleId(peer);
+  if (want.length() == 0) return;
+  int count = collectNimbleBonds();
+  if (count <= 0) return;
+  for (int i = 0; i < count; i++) {
+    String bondId = normalizeBleId(formatNimbleAddress(nimbleBondsCache.entries[i].addr));
+    String candidateIrk = nimbleBondIrkHex(nimbleBondsCache.entries[i].irk, nimbleBondsCache.entries[i].hasIrk);
+    bool matches = (bondId == want) ||
+                   (candidateIrk.length() == 32 && rpaMatchesIrk(want, candidateIrk));
+    if (matches) ble_store_util_delete_peer(&nimbleBondsCache.entries[i].addr);
+  }
+}
+#else
+bool readBondDetails(const String &peer, String &canonicalId, String &irkHex) {
+  (void)peer; (void)canonicalId; (void)irkHex;
+  return false;
+}
+void deleteBleBondForPeer(const String &peer) { (void)peer; }
+#endif
+
+void saveProximityPeersNvsLocked() {
+  if (!prefsReady) return;
+  prefs.putUInt("pCount", (uint32_t)proximityPeerCount);
+  for (int i = 0; i < MAX_PROXIMITY_PEERS; i++) {
+    char idKey[10];
+    char irkKey[11];
+    snprintf(idKey, sizeof(idKey), "pId%d", i);
+    snprintf(irkKey, sizeof(irkKey), "pIrk%d", i);
+    if (i < proximityPeerCount) {
+      prefs.putString(idKey, proximityPeers[i].id);
+      if (proximityPeers[i].hasIrk) {
+        char hex[33];
+        irkBytesToHex(proximityPeers[i].irk, hex);
+        prefs.putString(irkKey, hex);
+      } else {
+        prefs.remove(irkKey);
+      }
+    } else {
+      prefs.remove(idKey);
+      prefs.remove(irkKey);
+    }
+  }
+}
+
+int findProximityPeerIndexLocked(const char *id) {
+  if (id == nullptr || id[0] == '\0') return -1;
+  for (int i = 0; i < proximityPeerCount; i++) {
+    if (strcmp(proximityPeers[i].id, id) == 0) return i;
+  }
+  return -1;
+}
+
+bool upsertProximityPeerFixedLocked(const char *id, const uint8_t *irk, bool persist) {
+  char clean[PROXIMITY_ID_BUF];
+  if (!normalizeBleIdCharsToBuf(id, clean, sizeof(clean))) return false;
+  int index = findProximityPeerIndexLocked(clean);
+  if (index >= 0) {
+    if (irk != nullptr && (!proximityPeers[index].hasIrk ||
+        memcmp(proximityPeers[index].irk, irk, 16) != 0)) {
+      memcpy(proximityPeers[index].irk, irk, 16);
+      proximityPeers[index].hasIrk = true;
+      if (persist) saveProximityPeersNvsLocked();
+      return true;
+    }
+    return false;
+  }
+  if (proximityPeerCount < MAX_PROXIMITY_PEERS) {
+    index = proximityPeerCount++;
+  } else {
+    // Prefer replacing an entry without an IRK, otherwise the last entry.
+    index = MAX_PROXIMITY_PEERS - 1;
+    for (int i = 0; i < proximityPeerCount; i++) {
+      if (!proximityPeers[i].hasIrk) { index = i; break; }
+    }
+  }
+  strncpy(proximityPeers[index].id, clean, PROXIMITY_ID_BUF - 1);
+  proximityPeers[index].id[PROXIMITY_ID_BUF - 1] = '\0';
+  if (irk != nullptr) {
+    memcpy(proximityPeers[index].irk, irk, 16);
+    proximityPeers[index].hasIrk = true;
+  } else {
+    memset(proximityPeers[index].irk, 0, 16);
+    proximityPeers[index].hasIrk = false;
+  }
+  if (persist) saveProximityPeersNvsLocked();
+  return true;
+}
+
+bool upsertProximityPeerLocked(const String &id, const String &irk, bool persist) {
+  uint8_t bytes[16];
+  bool hasIrk = irkHexToBytes(irk, bytes);
+  return upsertProximityPeerFixedLocked(id.c_str(), hasIrk ? bytes : nullptr, persist);
+}
+
+void removeProximityPeerLocked(const String &id, bool persist) {
+  char clean[PROXIMITY_ID_BUF];
+  if (!normalizeBleIdToBuf(id, clean, sizeof(clean))) return;
+  int index = findProximityPeerIndexLocked(clean);
+  if (index >= 0) {
+    for (int i = index; i < proximityPeerCount - 1; i++) proximityPeers[i] = proximityPeers[i + 1];
+    memset(&proximityPeers[proximityPeerCount - 1], 0, sizeof(ProximityPeerRecord));
+    proximityPeerCount--;
+  }
+  String updated = removeFromCsv(activeProximityIds, String(clean));
+  if (updated != activeProximityIds) {
+    activeProximityIds = updated;
+    if (prefsReady) prefs.putString("proxPeers", activeProximityIds);
+  }
+  String updatedPending = removeFromCsv(proximityLocalPendingIds, String(clean));
+  if (updatedPending != proximityLocalPendingIds) {
+    proximityLocalPendingIds = updatedPending;
+    if (prefsReady) prefs.putString("proxPend", proximityLocalPendingIds);
+  }
+  if (persist) saveProximityPeersNvsLocked();
+  deleteBleBondForPeer(String(clean));
+  clearProximityResolveCache();
+}
+
+void clearProximityPeersLocked(bool persist) {
+  for (int i = 0; i < proximityPeerCount; i++) {
+    if (proximityPeers[i].id[0] != '\0') deleteBleBondForPeer(String(proximityPeers[i].id));
+    memset(&proximityPeers[i], 0, sizeof(ProximityPeerRecord));
+  }
+  proximityPeerCount = 0;
+  activeProximityIds = "";
+  proximityLocalPendingIds = "";
+  if (prefsReady) {
+    prefs.putString("proxPeers", "");
+    prefs.putString("proxOff", "");
+    prefs.putString("proxPend", "");
+  }
+  disabledProximityIds = "";
+  if (persist) saveProximityPeersNvsLocked();
+  clearProximityResolveCache();
+}
+
+void upsertProximityPeer(const String &id, const String &irk, bool persist) {
+  lockProximity();
+  upsertProximityPeerLocked(id, irk, persist);
+  unlockProximity();
+}
+
+void removeProximityPeer(const String &id, bool persist) {
+  lockProximity();
+  removeProximityPeerLocked(id, persist);
+  unlockProximity();
+}
+
+void clearProximityPeers(bool persist) {
+  lockProximity();
+  clearProximityPeersLocked(persist);
+  unlockProximity();
+}
+
+// Restores the peer table from NVS. Older firmware only stored the active CSV
+// in proxPeers: those IDs are migrated into the new table with an empty IRK so
+// existing pairings keep working until the server sends their persisted IRKs.
+void loadProximityPeersNvs() {
+  proximityPeerCount = 0;
+  memset(proximityPeers, 0, sizeof(proximityPeers));
+  if (!prefsReady) return;
+  int count = (int)prefs.getUInt("pCount", 0);
+  if (count > MAX_PROXIMITY_PEERS) count = MAX_PROXIMITY_PEERS;
+  for (int i = 0; i < count; i++) {
+    char idKey[10];
+    char irkKey[11];
+    snprintf(idKey, sizeof(idKey), "pId%d", i);
+    snprintf(irkKey, sizeof(irkKey), "pIrk%d", i);
+    String idString = prefs.getString(idKey, "");
+    char id[PROXIMITY_ID_BUF];
+    if (!normalizeBleIdToBuf(idString, id, sizeof(id))) continue;
+    uint8_t irk[16];
+    bool hasIrk = irkHexToBytes(prefs.getString(irkKey, ""), irk);
+    if (proximityPeerCount < MAX_PROXIMITY_PEERS) {
+      strncpy(proximityPeers[proximityPeerCount].id, id, PROXIMITY_ID_BUF - 1);
+      proximityPeers[proximityPeerCount].id[PROXIMITY_ID_BUF - 1] = '\0';
+      if (hasIrk) memcpy(proximityPeers[proximityPeerCount].irk, irk, 16);
+      proximityPeers[proximityPeerCount].hasIrk = hasIrk;
+      proximityPeerCount++;
+    }
+  }
+  if (proximityPeerCount == 0 && activeProximityIds.length() > 0) {
+    int start = 0;
+    while (start < (int)activeProximityIds.length()) {
+      int comma = activeProximityIds.indexOf(',', start);
+      String token = comma < 0 ? activeProximityIds.substring(start)
+                               : activeProximityIds.substring(start, comma);
+      start = comma < 0 ? (int)activeProximityIds.length() : comma + 1;
+      char id[PROXIMITY_ID_BUF];
+      if (normalizeBleIdToBuf(token, id, sizeof(id)) && proximityPeerCount < MAX_PROXIMITY_PEERS) {
+        strncpy(proximityPeers[proximityPeerCount].id, id, PROXIMITY_ID_BUF - 1);
+        proximityPeers[proximityPeerCount].id[PROXIMITY_ID_BUF - 1] = '\0';
+        proximityPeers[proximityPeerCount].hasIrk = false;
+        proximityPeerCount++;
+      }
+    }
+    saveProximityPeersNvsLocked();
+  }
+}
+
+// Applies the server's BLE policy in one locked pass: active IDs gate unlocks,
+// disabled IDs stay resolvable (so their phone is never mistaken for a new
+// device), and persisted IRKs are restored into the peer table.
+// True when the policy IRK CSV has an entry whose ID matches the peer.
+bool proximityIrkCsvHasId(const String &irkCsv, const char *peerId) {
+  if (peerId == nullptr || peerId[0] == '\0') return false;
+  int start = 0;
+  while (start < (int)irkCsv.length()) {
+    int comma = irkCsv.indexOf(',', start);
+    String entry = irkCsv.substring(start, comma < 0 ? irkCsv.length() : comma);
+    start = comma < 0 ? (int)irkCsv.length() : comma + 1;
+    int eq = entry.indexOf('=');
+    if (eq < 0) continue;
+    char id[PROXIMITY_ID_BUF];
+    if (!normalizeBleIdToBuf(entry.substring(0, eq), id, sizeof(id))) continue;
+    if (strcmp(id, peerId) == 0) return true;
+  }
+  return false;
+}
+
+// The Supabase heartbeat accessPolicy is the single source of truth. Peers not
+// listed in activeProximity or disabledProximity are removed from RAM, NVS and
+// the bond store. An IRK is kept only when proximityIrks carries it this beat;
+// a stale key can therefore never survive a delete or re-pair.
+void syncProximityPolicy(const String &activeCsv, const String &disabledCsv, const String &irkCsv) {
+  String active = normalizeBleIdCsv(activeCsv);
+  String disabled = normalizeBleIdCsv(disabledCsv);
+  lockProximity();
+  if (disabledProximityIds != disabled) {
+    disabledProximityIds = disabled;
+    if (prefsReady) prefs.putString("proxOff", disabled);
+  }
+  // Local pending IDs are legacy only. The server policy now decides access.
+  if (proximityLocalPendingIds.length() > 0) {
+    proximityLocalPendingIds = "";
+    if (prefsReady) prefs.putString("proxPend", "");
+  }
+  bool changed = false;
+  if (activeProximityIds != active) {
+    activeProximityIds = active;
+    if (prefsReady) prefs.putString("proxPeers", active);
+    changed = true;
+  }
+
+  int activeCount = 0;
+  int disabledCount = 0;
+  int irkCount = 0;
+  int start = 0;
+  while (start < (int)active.length()) {
+    int comma = active.indexOf(',', start);
+    String token = active.substring(start, comma < 0 ? active.length() : comma);
+    start = comma < 0 ? (int)active.length() : comma + 1;
+    activeCount++;
+    if (upsertProximityPeerLocked(token, "", false)) changed = true;
+  }
+
+  start = 0;
+  while (start < (int)disabled.length()) {
+    int comma = disabled.indexOf(',', start);
+    String token = disabled.substring(start, comma < 0 ? disabled.length() : comma);
+    start = comma < 0 ? (int)disabled.length() : comma + 1;
+    disabledCount++;
+    if (upsertProximityPeerLocked(token, "", false)) changed = true;
+  }
+
+  // Apply server IRKs only to peers that are in the current active/disabled policy.
+  start = 0;
+  while (start < (int)irkCsv.length()) {
+    int comma = irkCsv.indexOf(',', start);
+    String entry = irkCsv.substring(start, comma < 0 ? irkCsv.length() : comma);
+    start = comma < 0 ? (int)irkCsv.length() : comma + 1;
+    int eq = entry.indexOf('=');
+    if (eq < 0) continue;
+    char idBuf[PROXIMITY_ID_BUF];
+    if (!normalizeBleIdToBuf(entry.substring(0, eq), idBuf, sizeof(idBuf))) continue;
+    int index = findProximityPeerIndexLocked(idBuf);
+    if (index < 0) continue;
+    String irkHex = normalizeIrkHex(entry.substring(eq + 1));
+    uint8_t irk[16];
+    if (irkHex.length() != 32 || !irkHexToBytes(irkHex, irk)) continue;
+    irkCount++;
+    if (!proximityPeers[index].hasIrk ||
+        memcmp(proximityPeers[index].irk, irk, 16) != 0) {
+      memcpy(proximityPeers[index].irk, irk, 16);
+      proximityPeers[index].hasIrk = true;
+      changed = true;
+    }
+  }
+
+  // Clear any IRK the server no longer sends, then remove peers that are no
+  // longer present in activeProximity or disabledProximity.
+  int pruned = 0;
+  for (int i = 0; i < proximityPeerCount; ) {
+    char id[PROXIMITY_ID_BUF];
+    strncpy(id, proximityPeers[i].id, PROXIMITY_ID_BUF - 1);
+    id[PROXIMITY_ID_BUF - 1] = '\0';
+    bool inPolicy = csvHasFixed(active, id) || csvHasFixed(disabled, id);
+    if (!inPolicy) {
+      if (prefsReady) {
+        String key = nameKey("prox", String(id));
+        prefs.remove(key.c_str());
+      }
+      deleteBleBondForPeer(String(id));
+      for (int j = i; j < proximityPeerCount - 1; j++) proximityPeers[j] = proximityPeers[j + 1];
+      memset(&proximityPeers[proximityPeerCount - 1], 0, sizeof(ProximityPeerRecord));
+      proximityPeerCount--;
+      pruned++;
+      changed = true;
+      continue;
+    }
+    if (proximityPeers[i].hasIrk && !proximityIrkCsvHasId(irkCsv, id)) {
+      memset(proximityPeers[i].irk, 0, 16);
+      proximityPeers[i].hasIrk = false;
+      changed = true;
+    }
+    i++;
+  }
+  if (changed) saveProximityPeersNvsLocked();
+  int peersNow = proximityPeerCount;
+  unlockProximity();
+  if (changed) clearProximityResolveCache();
+  Serial.printf("PROXIMITY: policy sync active=%d disabled=%d irks=%d peers=%d pruned=%d changed=%d\n",
+                activeCount, disabledCount, irkCount, peersNow, pruned, changed ? 1 : 0);
+}
+
+void logProximityPeerTable(const char *tag) {
+  lockProximity();
+  Serial.printf("PROXIMITY: peer table (%s): %d peer(s)\n", tag, proximityPeerCount);
+  for (int i = 0; i < proximityPeerCount; i++) {
+    Serial.printf("PROXIMITY:   peer[%d]=%s irk=%s\n", i, proximityPeers[i].id,
+                  proximityPeers[i].hasIrk ? "yes" : "no");
+  }
+  unlockProximity();
+}
+
+void logProximityBondStore(const char *tag) {
+#if defined(CONFIG_BLUEDROID_ENABLED)
+  Serial.printf("PROXIMITY: bond store (%s): %d bond(s)\n", tag, esp_ble_get_bond_device_num());
+#elif defined(CONFIG_NIMBLE_ENABLED)
+  int count = collectNimbleBonds();
+  Serial.printf("PROXIMITY: bond store (%s): count=%d\n", tag, count);
+  for (int i = 0; i < count; i++) {
+    String irk = nimbleBondIrkHex(nimbleBondsCache.entries[i].irk, nimbleBondsCache.entries[i].hasIrk);
+    Serial.printf("PROXIMITY:   bond[%d]=%s type=%u irk=%s\n", i,
+                  formatNimbleAddress(nimbleBondsCache.entries[i].addr).c_str(),
+                  (unsigned)nimbleBondsCache.entries[i].addr.type,
+                  irk.length() == 32 ? "yes" : "no");
+  }
+#else
+  Serial.printf("PROXIMITY: bond store (%s): unsupported stack\n", tag);
+#endif
+}
+
+// Bond IRKs are a fallback only. Merge fills an IRK for a peer that already
+// exists in the server policy and currently has no IRK. It never adds a
+// bond-only peer and never overwrites the server IRK: doing either left stale
+// peers or a wrong key that broke RPA matching for a valid phone.
+bool mergeBondIrkIntoPolicyPeer(const char *id, const uint8_t *irk, bool hasIrk) {
+  if (id == nullptr || id[0] == '\0' || irk == nullptr || !hasIrk) return false;
+  bool updated = false;
+  lockProximity();
+  if (csvHasFixed(activeProximityIds, id) || csvHasFixed(disabledProximityIds, id)) {
+    int index = findProximityPeerIndexLocked(id);
+    if (index >= 0 && !proximityPeers[index].hasIrk) {
+      memcpy(proximityPeers[index].irk, irk, 16);
+      proximityPeers[index].hasIrk = true;
+      updated = true;
+    }
+  }
+  unlockProximity();
+  return updated;
+}
+
+int mergeProximityBondIrks(const char *tag) {
+  int merged = 0;
+  int skippedStale = 0;
+#if defined(CONFIG_BLUEDROID_ENABLED)
+  int num = esp_ble_get_bond_device_num();
+  if (num > 0) {
+    if (num > PROXIMITY_BOND_LIST_MAX) num = PROXIMITY_BOND_LIST_MAX;
+    esp_ble_bond_dev_t *list = (esp_ble_bond_dev_t *)calloc((size_t)num, sizeof(esp_ble_bond_dev_t));
+    if (list != nullptr) {
+      int count = num;
+      if (esp_ble_get_bond_device_list(&count, list) == ESP_OK) {
+        for (int i = 0; i < count; i++) {
+          bool hasPid = (list[i].bond_key.key_mask & ESP_BLE_ID_KEY_MASK) != 0;
+          String bondAddr = formatBleAddress(list[i].bd_addr);
+          String staticAddr = hasPid ? formatBleAddress(list[i].bond_key.pid_key.static_addr) : String("");
+          char id[PROXIMITY_ID_BUF];
+          if (normalizeBleIdToBuf(staticAddr, id, sizeof(id)) == false) {
+            if (!normalizeBleIdToBuf(bondAddr, id, sizeof(id))) continue;
+          }
+          uint8_t irk[16];
+          bool hasIrk = false;
+          if (hasPid) {
+            String irkHex = irkBytesToHexStandard(list[i].bond_key.pid_key.irk);
+            hasIrk = irkHexToBytes(irkHex, irk);
+          }
+          if (mergeBondIrkIntoPolicyPeer(id, irk, hasIrk)) merged++;
+          else skippedStale++;
+        }
+      }
+      free(list);
+    }
+  }
+#elif defined(CONFIG_NIMBLE_ENABLED)
+  int bondCount = collectNimbleBonds();
+  for (int i = 0; i < bondCount; i++) {
+    String bondAddr = formatNimbleAddress(nimbleBondsCache.entries[i].addr);
+    char id[PROXIMITY_ID_BUF];
+    if (!normalizeBleIdToBuf(bondAddr, id, sizeof(id))) continue;
+    String irkHex = nimbleBondIrkHex(nimbleBondsCache.entries[i].irk, nimbleBondsCache.entries[i].hasIrk);
+    uint8_t irk[16];
+    bool hasIrk = irkHexToBytes(irkHex, irk);
+    if (mergeBondIrkIntoPolicyPeer(id, irk, hasIrk)) merged++;
+    else skippedStale++;
+  }
+#endif
+  if (merged > 0) {
+    lockProximity();
+    saveProximityPeersNvsLocked();
+    unlockProximity();
+    clearProximityResolveCache();
+  }
+  Serial.printf("PROXIMITY: bond IRK merge (%s): %d peer(s) updated, %d bond(s) ignored (not in policy or IRK already set)\n", tag, merged, skippedStale);
+  return merged;
+}
+
 void recordProximityPeer(const String &address) {
   String formatted = address;
   formatted.trim();
   formatted.toUpperCase();
   if (formatted.length() < 4) return;
-  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+  lockProximity();
   proximityPeerAddress = formatted;
-  if (proximityMutex) xSemaphoreGive(proximityMutex);
+  unlockProximity();
+}
+
+void setProximityPairReply(const String &reply) {
+  lockProximity();
+  String previous = proximityPairReply;
+  proximityPairReply = reply;
+  unlockProximity();
+  if (proximityCharacteristic) proximityCharacteristic->setValue(reply.c_str());
+  Serial.printf("BLE[%lu ms]: pairing reply %s -> %s\n", (unsigned long)millis(),
+                previous.c_str(), reply.c_str());
 }
 
 void recordProximityPair(const String &address) {
@@ -1978,10 +3155,11 @@ void recordProximityPair(const String &address) {
   formatted.trim();
   formatted.toUpperCase();
   if (formatted.length() < 4) return;
-  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+  lockProximity();
   proximityPairAddress = formatted;
   proximityPairDetected = true;
-  if (proximityMutex) xSemaphoreGive(proximityMutex);
+  proximityPairDetectedAt = millis();
+  unlockProximity();
   Serial.print("BLE: phone connected - ");
   Serial.println(formatted);
 }
@@ -1993,27 +3171,101 @@ class ProximityServerCallbacks : public BLEServerCallbacks {
     if (param != nullptr) {
       String peer = formatBleAddress(param->connect.remote_bda);
       recordProximityPeer(peer);
+      // Ask for a bonded encrypted link while pairing so the phone distributes
+      // its IRK. Just Works (NoInputNoOutput) is used; no passkey is displayed.
+      if (proximityPairingActive) {
+        esp_ble_set_encryption(param->connect.remote_bda, ESP_BLE_SEC_ENCRYPT);
+      }
       // Older commands without a pairing code keep the previous behavior.
       if (proximityPairCode.length() == 0) recordProximityPair(peer);
     }
   }
-#elif defined(CONFIG_NIMBLE_ENABLED)
-  void onConnect(BLEServer *pServer, ble_gap_conn_desc *desc) {
-    (void)pServer;
-    if (desc != nullptr) {
-      String peer = formatBleAddress(desc->peer_id_addr.val);
-      recordProximityPeer(peer);
-      if (proximityPairCode.length() == 0) recordProximityPair(peer);
-    }
-  }
-#endif
   void onDisconnect(BLEServer *pServer) {
     (void)pServer;
-    // Keep advertising while the 60 second window is still open.
+    Serial.println("BLE: phone disconnected.");
     if (proximityPairingActive && proximityBleReady) {
       BLEDevice::startAdvertising();
     }
   }
+#elif defined(CONFIG_NIMBLE_ENABLED)
+  void onConnect(BLEServer *pServer, ble_gap_conn_desc *desc) override {
+    (void)pServer;
+    if (desc == nullptr) return;
+    String peer = formatNimbleAddress(desc->peer_id_addr);
+    String ota = formatNimbleAddress(desc->peer_ota_addr);
+    recordProximityPeer(peer);
+    bool pairing = false;
+    bool legacyNoCode = false;
+    lockProximity();
+    proximityPairLinkConnected = true;
+    proximityPairConnHandle = desc->conn_handle;
+    proximityPairSecurityDone = false;
+    proximityPairConnParamsRequested = false;
+    proximityPairConnectedAt = millis();
+    pairing = proximityPairingActive;
+    legacyNoCode = (proximityPairCode.length() == 0);
+    // Do not send a Security Request here. An early request races with GATT
+    // service discovery on a second phone and can drop the link before the
+    // pairing code is written. The encrypted characteristic triggers bonding
+    // when the browser reads or writes it.
+    unlockProximity();
+    Serial.printf("BLE[%lu ms]: phone connected - peer=%s ota=%s conn=%u itvl=%u latency=%u timeout=%u encrypted=%d bonded=%d authenticated=%d keySize=%u pairing=%d codeRequired=%d\n",
+                  (unsigned long)millis(), peer.c_str(), ota.c_str(), (unsigned)desc->conn_handle,
+                  (unsigned)desc->conn_itvl, (unsigned)desc->conn_latency,
+                  (unsigned)desc->supervision_timeout,
+                  desc->sec_state.encrypted, desc->sec_state.bonded,
+                  desc->sec_state.authenticated, (unsigned)desc->sec_state.key_size,
+                  pairing ? 1 : 0, legacyNoCode ? 0 : 1);
+    // Older commands without a pairing code keep the old connect-only flow.
+    if (legacyNoCode) recordProximityPair(peer);
+    else if (pairing) Serial.printf("BLE[%lu ms]: waiting for browser GATT read/write (security starts on encrypted access).\n", (unsigned long)millis());
+  }
+  void onDisconnect(BLEServer *pServer, ble_gap_conn_desc *desc) override {
+    (void)pServer;
+    String peer = desc ? formatNimbleAddress(desc->peer_id_addr) : String("");
+    Serial.printf("BLE[%lu ms]: phone disconnected - %s (conn=%u encrypted=%d bonded=%d keySize=%u).\n",
+                  (unsigned long)millis(), peer.c_str(),
+                  desc ? (unsigned)desc->conn_handle : 0u,
+                  desc ? desc->sec_state.encrypted : 0,
+                  desc ? desc->sec_state.bonded : 0,
+                  desc ? (unsigned)desc->sec_state.key_size : 0u);
+    lockProximity();
+    proximityPairLinkConnected = false;
+    proximityPairBondRequested = false;
+    proximityPairSecurityDone = false;
+    proximityPairConnParamsRequested = false;
+    proximityPairConnectedAt = 0;
+    if (desc == nullptr || proximityPairConnHandle == desc->conn_handle) {
+      proximityPairConnHandle = 0xFFFF;
+    }
+    unlockProximity();
+    // Do not start advertising inside the NimBLE GAP callback. The main loop
+    // checks every 250 ms and starts fresh advertising with clean state.
+    // If no valid pairing write happened on this link, clear any stale error
+    // reply so the next connection starts from WAITING again.
+    bool resetReply = false;
+    lockProximity();
+    if (!proximityPairDetected && proximityPairReply != "WAITING") {
+      proximityPairReply = "WAITING";
+      resetReply = true;
+    }
+    unlockProximity();
+    if (resetReply) {
+      if (proximityCharacteristic) proximityCharacteristic->setValue("WAITING");
+      Serial.printf("BLE[%lu ms]: pairing reply reset to WAITING after incomplete link.\n",
+                    (unsigned long)millis());
+    }
+    if (proximityPairingActive && proximityBleReady) {
+      Serial.printf("BLE[%lu ms]: pairing link closed; main loop will re-advertise.\n",
+                    (unsigned long)millis());
+    }
+  }
+  void onMtuChanged(BLEServer *pServer, ble_gap_conn_desc *desc, uint16_t mtu) override {
+    (void)pServer;
+    Serial.printf("BLE[%lu ms]: GATT MTU %u on conn %u.\n", (unsigned long)millis(), (unsigned)mtu,
+                  desc ? (unsigned)desc->conn_handle : 0u);
+  }
+#endif
 };
 
 // Web Bluetooth writes ENROLL:<code> to the characteristic. The code is a
@@ -2021,88 +3273,466 @@ class ProximityServerCallbacks : public BLEServerCallbacks {
 // cannot claim the link by connecting alone. On success the characteristic
 // returns OK:<phone BLE address> for the browser to read.
 class ProximityCharacteristicCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic *characteristic) override {
-    if (!proximityPairingActive || !proximityBleReady || characteristic == nullptr) return;
-    String value = String(characteristic->getValue().c_str());
-    value.trim();
-    String expected = "ENROLL:" + proximityPairCode;
-    if (proximityPairCode.length() == 0 || value != expected) {
-      characteristic->setValue("ERR:bad-code");
-      Serial.println("BLE: pairing code rejected.");
+  void handleWrite(BLECharacteristic *characteristic, const String &descPeer,
+                   bool fromNimble, uint16_t connHandle, bool encrypted, bool bonded) {
+    if (characteristic == nullptr) return;
+    if (!proximityPairingActive || !proximityBleReady) {
+      Serial.printf("BLE[%lu ms]: pairing write ignored; window is closed (peer=%s encrypted=%d bonded=%d).\n",
+                    (unsigned long)millis(), descPeer.length() ? descPeer.c_str() : "?",
+                    encrypted ? 1 : 0, bonded ? 1 : 0);
       return;
     }
-    String peer = "";
-    if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
-    peer = proximityPeerAddress;
-    if (proximityMutex) xSemaphoreGive(proximityMutex);
+    if (descPeer.length() >= 4) recordProximityPeer(descPeer);
+    String value = String(characteristic->getValue().c_str());
+    value.trim();
+    Serial.printf("BLE[%lu ms]: GATT write received (len=%u encrypted=%d bonded=%d peer=%s value=%s).\n",
+                  (unsigned long)millis(), (unsigned)value.length(), encrypted ? 1 : 0, bonded ? 1 : 0,
+                  descPeer.length() ? descPeer.c_str() : "?",
+                  value.startsWith("ENROLL:") ? "ENROLL:..." : "(unexpected)");
+    String code = "";
+    lockProximity();
+    code = proximityPairCode;
+    unlockProximity();
+    String expected = "ENROLL:" + code;
+    if (code.length() == 0 || value != expected) {
+      Serial.printf("BLE[%lu ms]: pairing code rejected (value length=%u expected length=%u codeLen=%u encrypted=%d bonded=%d).\n",
+                    (unsigned long)millis(), (unsigned)value.length(),
+                    (unsigned)expected.length(), (unsigned)code.length(),
+                    encrypted ? 1 : 0, bonded ? 1 : 0);
+      setProximityPairReply("ERR:bad-code");
+      return;
+    }
+    String peer = descPeer;
+    lockProximity();
+    if (fromNimble) {
+      proximityPairConnHandle = connHandle;
+      proximityPairLinkConnected = true;
+      if (!encrypted || !bonded) proximityPairBondRequested = true;
+    }
+    if (peer.length() < 4) peer = proximityPeerAddress;
+    unlockProximity();
     if (peer.length() < 4) {
-      characteristic->setValue("ERR:no-peer");
+      setProximityPairReply("ERR:no-peer");
       Serial.println("BLE: pairing write had no peer address.");
       return;
     }
     String response = "OK:" + peer;
-    characteristic->setValue(response.c_str());
+    setProximityPairReply(response);
     recordProximityPair(peer);
+    Serial.printf("BLE[%lu ms]: pairing code accepted for %s (encrypted=%d bonded=%d); waiting for bond store.\n",
+                  (unsigned long)millis(), peer.c_str(), encrypted ? 1 : 0, bonded ? 1 : 0);
+  }
+public:
+  void onWrite(BLECharacteristic *characteristic) override {
+    handleWrite(characteristic, "", false, 0, false, false);
+  }
+#if defined(CONFIG_NIMBLE_ENABLED)
+  void onWrite(BLECharacteristic *characteristic, ble_gap_conn_desc *desc) override {
+    String peer = desc ? formatNimbleAddress(desc->peer_id_addr) : String("");
+    handleWrite(characteristic, peer, desc != nullptr,
+                desc ? desc->conn_handle : 0,
+                desc ? desc->sec_state.encrypted : false,
+                desc ? desc->sec_state.bonded : false);
+  }
+  void onRead(BLECharacteristic *characteristic, ble_gap_conn_desc *desc) override {
+    if (desc == nullptr) return;
+    // NimBLE can replace the characteristic value with the written payload
+    // after onWrite. Put the explicit reply back before the browser reads it.
+    lockProximity();
+    String reply = proximityPairReply;
+    unlockProximity();
+    if (characteristic) characteristic->setValue(reply.c_str());
+    Serial.printf("BLE[%lu ms]: GATT read from %s (encrypted=%d bonded=%d) reply=%s\n",
+                  (unsigned long)millis(),
+                  formatNimbleAddress(desc->peer_id_addr).c_str(),
+                  desc->sec_state.encrypted, desc->sec_state.bonded, reply.c_str());
+  }
+#endif
+};
+
+#if defined(CONFIG_NIMBLE_ENABLED)
+class ProximitySecurityCallbacks : public BLESecurityCallbacks {
+public:
+  bool onSecurityRequest() override {
+    Serial.println("BLE: phone requested security.");
+    return true;
+  }
+  void onAuthenticationComplete(ble_gap_conn_desc *desc) override {
+    if (desc == nullptr) {
+      Serial.println("BLE: pairing callback without connection info.");
+      return;
+    }
+    Serial.printf("BLE: pairing state peer=%s encrypted=%d bonded=%d authenticated=%d keySize=%u\n",
+                  formatNimbleAddress(desc->peer_id_addr).c_str(),
+                  desc->sec_state.encrypted, desc->sec_state.bonded,
+                  desc->sec_state.authenticated, desc->sec_state.key_size);
+    lockProximity();
+    proximityPairSecurityDone = true;
+    unlockProximity();
   }
 };
+
+#if defined(CONFIG_NIMBLE_ENABLED)
+// Read-only GAP diagnostic listener. Logs the exact disconnect reason and
+// connection parameter changes from NimBLE without consuming the event.
+int proximityGapEventHandler(struct ble_gap_event *event, void *param) {
+  (void)param;
+  if (event == nullptr) return 0;
+  switch (event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+      Serial.printf("BLE[%lu ms]: GAP connect status=%d conn=%u\n",
+                    (unsigned long)millis(), event->connect.status,
+                    (unsigned)event->connect.conn_handle);
+      break;
+    case BLE_GAP_EVENT_DISCONNECT:
+      Serial.printf("BLE[%lu ms]: GAP disconnect reason=0x%x conn=%u\n",
+                    (unsigned long)millis(), (unsigned)event->disconnect.reason,
+                    (unsigned)event->disconnect.conn.conn_handle);
+      break;
+    case BLE_GAP_EVENT_CONN_UPDATE_REQ:
+      if (event->conn_update_req.peer_params != nullptr) {
+        Serial.printf("BLE[%lu ms]: GAP phone asked interval=%u-%u latency=%u timeout=%u\n",
+                      (unsigned long)millis(),
+                      (unsigned)event->conn_update_req.peer_params->itvl_min,
+                      (unsigned)event->conn_update_req.peer_params->itvl_max,
+                      (unsigned)event->conn_update_req.peer_params->latency,
+                      (unsigned)event->conn_update_req.peer_params->supervision_timeout);
+      }
+      break;
+    case BLE_GAP_EVENT_CONN_UPDATE:
+      Serial.printf("BLE[%lu ms]: GAP conn update status=%d conn=%u\n",
+                    (unsigned long)millis(), event->conn_update.status,
+                    (unsigned)event->conn_update.conn_handle);
+      break;
+    case BLE_GAP_EVENT_ENC_CHANGE:
+      Serial.printf("BLE[%lu ms]: GAP encryption change status=%d conn=%u\n",
+                    (unsigned long)millis(), event->enc_change.status,
+                    (unsigned)event->enc_change.conn_handle);
+      break;
+    case BLE_GAP_EVENT_MTU:
+      Serial.printf("BLE[%lu ms]: GAP ATT MTU=%u conn=%u\n",
+                    (unsigned long)millis(), (unsigned)event->mtu.value,
+                    (unsigned)event->mtu.conn_handle);
+      break;
+    case BLE_GAP_EVENT_SUBSCRIBE:
+      Serial.printf("BLE[%lu ms]: GAP subscribe conn=%u handle=%u notify=%d indicate=%d\n",
+                    (unsigned long)millis(), (unsigned)event->subscribe.conn_handle,
+                    (unsigned)event->subscribe.attr_handle,
+                    event->subscribe.cur_notify, event->subscribe.cur_indicate);
+      break;
+    case BLE_GAP_EVENT_REPEAT_PAIRING:
+      Serial.printf("BLE[%lu ms]: GAP repeat pairing (old bond found on controller).\n",
+                    (unsigned long)millis());
+      break;
+    default:
+      break;
+  }
+  return 0;
+}
+#endif
+
+class ProximityDeviceCallbacks : public BLEDeviceCallbacks {
+public:
+  int onStoreStatus(struct ble_store_status_event *event, void *arg) override {
+    if (event != nullptr) {
+      if (event->event_code == BLE_STORE_EVENT_FULL) {
+        Serial.printf("BLE: bond store full (type=%d); evicting oldest bond.\n", event->full.obj_type);
+      } else if (event->event_code == BLE_STORE_EVENT_OVERFLOW) {
+        Serial.printf("BLE ERROR: bond store overflow (type=%d).\n", event->overflow.obj_type);
+      }
+    }
+    return ble_store_util_status_rr(event, arg);
+  }
+};
+#endif
 
 void setupProximityBle() {
   if (proximityBleReady) return;
   String bleName = "MH-Pair-" + String(DEVICE_ID);
   if (bleName.length() > 28) bleName = bleName.substring(0, 28);
-  BLEDevice::init(bleName.c_str());
+  if (!BLEDevice::init(bleName.c_str())) {
+    Serial.println("BLE ERROR: controller initialization failed.");
+    return;
+  }
+  Serial.printf("BLE: controller initialized as %s\n", bleName.c_str());
+#if defined(CONFIG_NIMBLE_ENABLED)
+  int mtuRc = BLEDevice::setMTU(PROXIMITY_PREFERRED_MTU);
+  Serial.printf("BLE: preferred MTU set to %u (rc=%d)\n",
+                (unsigned)PROXIMITY_PREFERRED_MTU, mtuRc);
+  BLEDevice::setCustomGapHandler(proximityGapEventHandler);
+#endif
+#if defined(CONFIG_NIMBLE_ENABLED)
+  // Bond with LE Secure Connections Just Works (no passkey, no MITM) and ask
+  // the phone for its Identity Resolving Key (IRK). Set the NimBLE fields
+  // directly so BLEServer does not force a security request on connect before
+  // the browser has discovered the service and written the pairing code.
+  ble_hs_cfg.sm_bonding = 1;
+  ble_hs_cfg.sm_mitm = 0;
+  ble_hs_cfg.sm_sc = 1;
+  ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
+  ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+  ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+  Serial.printf("BLE: security config bonding=%d sc=%d mitm=%d ioCap=%d ourKeys=0x%x theirKeys=0x%x\n",
+                ble_hs_cfg.sm_bonding, ble_hs_cfg.sm_sc, ble_hs_cfg.sm_mitm,
+                ble_hs_cfg.sm_io_cap, ble_hs_cfg.sm_our_key_dist, ble_hs_cfg.sm_their_key_dist);
+  BLEDevice::setSecurityCallbacks(new ProximitySecurityCallbacks());
+  BLEDevice::setDeviceCallbacks(new ProximityDeviceCallbacks());
+#elif defined(CONFIG_BLUEDROID_ENABLED)
+  BLESecurity *security = new BLESecurity();
+  security->setAuthenticationMode(ESP_LE_AUTH_REQ_SC_BOND);
+  security->setCapability(ESP_IO_CAP_NONE);
+  security->setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+  security->setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+#endif
   proximityBleServer = BLEDevice::createServer();
+  if (proximityBleServer == nullptr) {
+    Serial.println("BLE ERROR: server creation failed.");
+    return;
+  }
   proximityBleServer->setCallbacks(new ProximityServerCallbacks());
-  BLEService *service = proximityBleServer->createService("12345678-1234-1234-1234-1234567890AB");
+  BLEService *service = proximityBleServer->createService(PROXIMITY_SERVICE_UUID);
+  // Encryption is required for read and write. The phone therefore bonds and
+  // distributes its IRK before the pairing code can be written, so the same
+  // phone resolves by rotating RPA later.
   BLECharacteristic *characteristic = service->createCharacteristic(
-    "12345678-1234-1234-1234-1234567890AC",
-    BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
+    PROXIMITY_CHARACTERISTIC_UUID,
+    BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE |
+    BLECharacteristic::PROPERTY_READ_ENC | BLECharacteristic::PROPERTY_WRITE_ENC);
+#if defined(CONFIG_BLUEDROID_ENABLED)
+  characteristic->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED | ESP_GATT_PERM_WRITE_ENCRYPTED);
+#endif
   characteristic->setCallbacks(new ProximityCharacteristicCallbacks());
   characteristic->setValue("WAITING");
-  service->start();
+  if (!service->start()) {
+    Serial.println("BLE ERROR: pairing service failed to start.");
+    return;
+  }
   proximityCharacteristic = characteristic;
   proximityAdvertising = BLEDevice::getAdvertising();
   proximityAdvertising->addServiceUUID(service->getUUID());
   proximityAdvertising->setScanResponse(true);
   proximityAdvertising->setMinPreferred(0x06);
-  proximityAdvertising->setMinPreferred(0x12);
+  proximityAdvertising->setMaxPreferred(0x12);
+  // Start the GATT table now so the service and characteristic are ready
+  // before the first advertisement goes out.
+  proximityBleServer->start();
+  Serial.printf("BLE[%lu ms]: GATT server started=%d\n", (unsigned long)millis(),
+                proximityBleServer->isStarted() ? 1 : 0);
   proximityBleReady = true;
-  Serial.println("BLE: proximity radio initialized.");
+  Serial.printf("BLE: proximity radio initialized (service=%s characteristic=%s read+write encrypted-required).\n",
+                PROXIMITY_SERVICE_UUID, PROXIMITY_CHARACTERISTIC_UUID);
+}
+
+bool proximityBleLinkActive() {
+  if (proximityPairLinkConnected) return true;
+  return proximityBleServer != nullptr && proximityBleServer->getConnectedCount() > 0;
+}
+
+// Stops the door proximity scan while the pairing window is open. An active
+// scan shares the controller with the new phone link and takes airtime away
+// from GATT service discovery.
+void stopProximityScan() {
+  if (!proximityBleReady) return;
+  BLEScan *scan = BLEDevice::getScan();
+  if (scan != nullptr && scan->isScanning()) {
+    scan->stop();
+    Serial.println("BLE: proximity scan paused for pairing.");
+  }
+}
+
+void startProximityAdvertising(const char *reason) {
+  if (!proximityBleReady || proximityAdvertising == nullptr) return;
+  if (!proximityPairingActive) return;
+#if defined(CONFIG_NIMBLE_ENABLED)
+  if (proximityBleServer != nullptr && proximityBleServer->getConnectedCount() > 0) return;
+  // Stop any stale advertising state before a fresh start.
+  if (proximityAdvertising->isAdvertising()) {
+    proximityAdvertising->stop();
+    Serial.printf("BLE[%lu ms]: cleared old advertising state (%s).\n",
+                  (unsigned long)millis(), reason);
+  }
+  bool ok = proximityAdvertising->start();
+  if (ok) {
+    Serial.printf("BLE[%lu ms]: pairing advertising active (%s).\n",
+                  (unsigned long)millis(), reason);
+  } else {
+    Serial.printf("BLE[%lu ms]: pairing advertising FAILED (%s), active=%d.\n",
+                  (unsigned long)millis(), reason,
+                  proximityAdvertising->isAdvertising() ? 1 : 0);
+  }
+#else
+  BLEDevice::startAdvertising();
+  Serial.printf("BLE: pairing advertising started (%s).\n", reason);
+#endif
+}
+
+// Starts the bonding/security request from the main loop as soon as a phone
+// connects during the pairing window. Runs outside the NimBLE host callback.
+void serviceProximityBonding() {
+#if defined(CONFIG_NIMBLE_ENABLED)
+  if (!proximityBleReady || !proximityPairingActive) return;
+  static unsigned long lastAttemptAt = 0;
+  unsigned long now = millis();
+  if (now - lastAttemptAt < 500UL) return;
+  lastAttemptAt = now;
+
+  uint16_t handle = 0xFFFF;
+  bool wantBond = false;
+  bool securityDone = false;
+  lockProximity();
+  handle = proximityPairConnHandle;
+  wantBond = proximityPairBondRequested;
+  securityDone = proximityPairSecurityDone;
+  if (securityDone) {
+    proximityPairSecurityDone = false;
+    proximityPairBondRequested = false;
+  }
+  unlockProximity();
+  if (securityDone) {
+    Serial.println("BLE: security complete; bond store now:");
+    logProximityBondStore("security-done");
+    mergeProximityBondIrks("security-done");
+  }
+  if (handle == 0xFFFF) return;
+  struct ble_gap_conn_desc desc;
+  if (ble_gap_conn_find(handle, &desc) != 0) return;
+  // Request a stable, fast link once per connection. Do this from the main
+  // loop, not from the NimBLE callback, and after the link settles briefly.
+  unsigned long connectedAt = 0;
+  bool paramsRequested = true;
+  lockProximity();
+  connectedAt = proximityPairConnectedAt;
+  paramsRequested = proximityPairConnParamsRequested;
+  if (!paramsRequested && connectedAt != 0 && now - connectedAt >= PROXIMITY_CONN_PARAM_DELAY_MS) {
+    proximityPairConnParamsRequested = true;
+  }
+  unlockProximity();
+  if (!paramsRequested && connectedAt != 0 && now - connectedAt >= PROXIMITY_CONN_PARAM_DELAY_MS) {
+    Serial.printf("BLE[%lu ms]: conn %u current params interval=%u(%.2fms) latency=%u timeout=%u(%.0fms)\n",
+                  now, (unsigned)handle, (unsigned)desc.conn_itvl,
+                  desc.conn_itvl * 1.25, (unsigned)desc.conn_latency,
+                  (unsigned)desc.supervision_timeout, desc.supervision_timeout * 10.0);
+    bool ok = proximityBleServer != nullptr &&
+              proximityBleServer->requestConnParams(handle, PROXIMITY_CONN_MIN_INTERVAL,
+                                                    PROXIMITY_CONN_MAX_INTERVAL,
+                                                    PROXIMITY_CONN_LATENCY,
+                                                    PROXIMITY_CONN_TIMEOUT);
+    Serial.printf("BLE[%lu ms]: conn %u requested interval=%u-%u (%.1f-%.1fms) latency=%u timeout=%u (%ums) ok=%d\n",
+                  now, (unsigned)handle, PROXIMITY_CONN_MIN_INTERVAL,
+                  PROXIMITY_CONN_MAX_INTERVAL,
+                  PROXIMITY_CONN_MIN_INTERVAL * 1.25,
+                  PROXIMITY_CONN_MAX_INTERVAL * 1.25,
+                  (unsigned)PROXIMITY_CONN_LATENCY, (unsigned)PROXIMITY_CONN_TIMEOUT,
+                  (unsigned)PROXIMITY_CONN_TIMEOUT * 10u, ok ? 1 : 0);
+  }
+  if (desc.sec_state.encrypted && desc.sec_state.bonded) {
+    if (wantBond) {
+      lockProximity();
+      proximityPairBondRequested = false;
+      unlockProximity();
+      Serial.printf("BLE: link conn %u is encrypted (bonded=%d authenticated=%d keySize=%u).\n",
+                    (unsigned)handle, desc.sec_state.bonded,
+                    desc.sec_state.authenticated, (unsigned)desc.sec_state.key_size);
+    }
+    return;
+  }
+  if (!wantBond) return;
+  int rc = ble_gap_security_initiate(handle);
+  if (proximityPairLastSecurityLogAt == 0 || now - proximityPairLastSecurityLogAt >= 1000UL) {
+    proximityPairLastSecurityLogAt = now;
+    if (rc == 0 || rc == BLE_HS_EALREADY) {
+      Serial.printf("BLE: security/pairing request on conn %u (rc=%d).\n", (unsigned)handle, rc);
+    } else {
+      Serial.printf("BLE: security/pairing request FAILED on conn %u (rc=%d).\n", (unsigned)handle, rc);
+    }
+  }
+#endif
+}
+
+// Keeps the pairing window reliable: retries advertising if the first start
+// failed (for example while the scanner was still running) and stops stray
+// advertising that can restart after a failed connection.
+void serviceProximityPairing() {
+#if defined(CONFIG_NIMBLE_ENABLED)
+  static unsigned long lastCheck = 0;
+  if (!proximityBleReady || proximityAdvertising == nullptr) return;
+  unsigned long now = millis();
+  if (now - lastCheck < 250UL) return;
+  lastCheck = now;
+  if (!proximityPairingActive) {
+    if (proximityAdvertising->isAdvertising()) {
+      proximityAdvertising->stop();
+      Serial.println("BLE: stray pairing advertising stopped (window closed).");
+    }
+    return;
+  }
+  stopProximityScan();
+  if (proximityBleLinkActive()) return;
+  if (!proximityAdvertising->isAdvertising()) {
+    startProximityAdvertising("retry");
+  }
+#endif
 }
 
 void startProximityPairingMode(const String &pairCode) {
   setupProximityBle();
-  if (!proximityBleReady) return;
-  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+  if (!proximityBleReady) {
+    Serial.println("BLE ERROR: pairing window not opened; radio is not ready.");
+    return;
+  }
+  lockProximity();
   proximityPairDetected = false;
   proximityPairAddress = "";
   proximityPairIrk = "";
+  proximityPairDetectedAt = 0;
   proximityPeerAddress = "";
+  proximityPairReply = "WAITING";
   proximityPairCode = pairCode;
+  proximityPairBondRequested = false;
+  proximityPairConnHandle = 0xFFFF;
+  proximityPairLinkConnected = false;
+  proximityPairSecurityDone = false;
+  proximityPairLastSecurityLogAt = 0;
+  proximityPairConnParamsRequested = false;
+  proximityPairConnectedAt = 0;
   proximityPairingActive = true;
-  if (proximityMutex) xSemaphoreGive(proximityMutex);
+  unlockProximity();
   if (proximityCharacteristic) proximityCharacteristic->setValue("WAITING");
-  BLEDevice::startAdvertising();
-  Serial.println("BLE: pairing advertising started (60 s window).");
+  stopProximityScan();
+  startProximityAdvertising("window-start");
+  Serial.printf("BLE[%lu ms]: pairing window open (%s), %lu s.\n", (unsigned long)millis(), pairCode.length() ? "code required" : "connect only", (unsigned long)PROXIMITY_PAIR_WINDOW_SECONDS);
 }
 
 void stopProximityPairingMode() {
-  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+  lockProximity();
   proximityPairingActive = false;
   proximityPairCode = "";
   proximityPeerAddress = "";
-  if (proximityMutex) xSemaphoreGive(proximityMutex);
-  if (proximityBleReady) BLEDevice::stopAdvertising();
+  proximityPairBondRequested = false;
+  proximityPairLinkConnected = false;
+  proximityPairSecurityDone = false;
+  proximityPairConnParamsRequested = false;
+  proximityPairConnectedAt = 0;
+  proximityPairReply = "WAITING";
+  unlockProximity();
+  if (proximityBleReady) {
+#if defined(CONFIG_NIMBLE_ENABLED)
+    if (proximityAdvertising != nullptr) proximityAdvertising->stop();
+#else
+    BLEDevice::stopAdvertising();
+#endif
+  }
   Serial.println("BLE: pairing advertising stopped.");
 }
 
-bool proximityIdActive(const String &id) {
-  if (id.length() == 0) return false;
-  String peers = "";
-  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
-  peers = activeProximityIds;
-  if (proximityMutex) xSemaphoreGive(proximityMutex);
-  return csvHas(peers, id);
+bool proximityIdActive(const char *id) {
+  if (id == nullptr || id[0] == '\0') return false;
+  lockProximity();
+  // The server heartbeat policy is the only allow-list. A bond-only peer or a
+  // legacy local entry must not unlock after the server deletes it.
+  bool allowed = csvHasFixed(activeProximityIds, id) && !csvHasFixed(disabledProximityIds, id);
+  unlockProximity();
+  return allowed;
 }
 
 String proximityDisplayName(const String &id) {
@@ -2111,21 +3741,139 @@ String proximityDisplayName(const String &id) {
   return "Bluetooth Proximity";
 }
 
+bool formatCompactBleAddress(BLEAddress &address, char out[PROXIMITY_ID_BUF]) {
+  uint8_t *raw = address.getNative();
+  if (raw == nullptr) return false;
+#if defined(CONFIG_NIMBLE_ENABLED)
+  snprintf(out, PROXIMITY_ID_BUF, "%02X%02X%02X%02X%02X%02X",
+           raw[5], raw[4], raw[3], raw[2], raw[1], raw[0]);
+#else
+  snprintf(out, PROXIMITY_ID_BUF, "%02X%02X%02X%02X%02X%02X",
+           raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]);
+#endif
+  return strlen(out) == PROXIMITY_ID_CHARS;
+}
+
 struct ProximitySample {
-  String id;
+  char id[PROXIMITY_ID_BUF];
   int samples[PROXIMITY_RSSI_SAMPLES];
   int count = 0;
   int next = 0;
+  int streak = 0;
+  bool near = false;
+  unsigned long lastNearAt = 0;
   unsigned long lastSeen = 0;
+  // Per-phone cooldown: one phone never blocks another phone.
+  unsigned long cooldownUntil = 0;
+  unsigned long unlockedAt = 0;
 };
 ProximitySample proximitySamples[PROXIMITY_MAX_TRACKED];
 
-void noteProximitySample(const String &id, int rssi) {
+// A phone that leaves range clears its presence latch and RSSI history, but
+// keeps its own cooldown. A short drop-out (for example an RSSI dip or a scan
+// pause) must not reset the latch and cause another unlock/lock cycle, and a
+// re-entry inside the cooldown must wait for the cooldown to end.
+void clearProximityPresence(int slot, const char *reason) {
+  if (slot < 0 || slot >= PROXIMITY_MAX_TRACKED) return;
+  ProximitySample &sample = proximitySamples[slot];
+  bool wasNear = sample.near;
+  sample.near = false;
+  sample.lastNearAt = 0;
+  sample.count = 0;
+  sample.next = 0;
+  sample.streak = 0;
+  if (wasNear && sample.id[0] != '\0') {
+    unsigned long now = millis();
+    unsigned long remaining = 0;
+    if (sample.unlockedAt != 0 && now - sample.unlockedAt < proximityCooldownMs) {
+      remaining = proximityCooldownMs - (now - sample.unlockedAt);
+    }
+    Serial.printf("PROXIMITY: %s left range (%s) - cooldown remaining %lu ms\n",
+                  sample.id, reason, remaining);
+  }
+}
+
+// Short-lived caches for resolved RPA -> canonical peer. Fixed storage keeps
+// the scan callback free of heap allocations.
+struct ProximityResolveCache {
+  char observed[PROXIMITY_ID_BUF];
+  char canonical[PROXIMITY_ID_BUF];
+  unsigned long expiresAt;
+};
+ProximityResolveCache proximityResolveCache[PROXIMITY_RESOLVE_CACHE_SIZE];
+
+struct ProximityNegativeCache {
+  char observed[PROXIMITY_ID_BUF];
+  unsigned long expiresAt;
+};
+ProximityNegativeCache proximityNegativeCache[PROXIMITY_NEGATIVE_CACHE_SIZE];
+
+void clearProximityResolveCache() {
+  lockProximity();
+  memset(proximityResolveCache, 0, sizeof(proximityResolveCache));
+  memset(proximityNegativeCache, 0, sizeof(proximityNegativeCache));
+  unlockProximity();
+}
+
+unsigned long proximityRejectLogAt = 0;
+char proximityRejectLast[PROXIMITY_ID_BUF] = {0};
+
+void logProximityReject(const char *observed, const char *reason) {
+  unsigned long now = millis();
+  if (observed != nullptr && strcmp(observed, proximityRejectLast) == 0 &&
+      proximityRejectLogAt != 0 && now - proximityRejectLogAt < 5000UL) return;
+  if (proximityRejectLogAt != 0 && now - proximityRejectLogAt < 1000UL) return;
+  proximityRejectLogAt = now;
+  if (observed != nullptr) {
+    strncpy(proximityRejectLast, observed, PROXIMITY_ID_BUF - 1);
+    proximityRejectLast[PROXIMITY_ID_BUF - 1] = '\0';
+  }
+  Serial.printf("PROXIMITY: rejected %s - %s\n", observed != nullptr ? observed : "?", reason);
+}
+
+void popProximityUnlockLocked() {
+  if (proximityUnlockCount <= 0) return;
+  proximityUnlockHead = (proximityUnlockHead + 1) % PROXIMITY_UNLOCK_QUEUE_SIZE;
+  proximityUnlockCount--;
+  if (proximityUnlockCount == 0) {
+    proximityUnlockHead = 0;
+    proximityUnlockTail = 0;
+  }
+}
+
+bool enqueueProximityUnlock(const char *id) {
+  if (id == nullptr || id[0] == '\0') return false;
+  bool duplicate = false;
+  bool queued = false;
+  bool full = false;
+  lockProximity();
+  for (int i = 0; i < proximityUnlockCount; i++) {
+    int index = (proximityUnlockHead + i) % PROXIMITY_UNLOCK_QUEUE_SIZE;
+    if (strcmp(proximityUnlockQueue[index], id) == 0) { duplicate = true; break; }
+  }
+  if (!duplicate) {
+    if (proximityUnlockCount < PROXIMITY_UNLOCK_QUEUE_SIZE) {
+      strncpy(proximityUnlockQueue[proximityUnlockTail], id, PROXIMITY_ID_BUF - 1);
+      proximityUnlockQueue[proximityUnlockTail][PROXIMITY_ID_BUF - 1] = '\0';
+      proximityUnlockTail = (proximityUnlockTail + 1) % PROXIMITY_UNLOCK_QUEUE_SIZE;
+      proximityUnlockCount++;
+      queued = true;
+    } else {
+      full = true;
+    }
+  }
+  unlockProximity();
+  if (full) Serial.printf("PROXIMITY: unlock queue full; dropping request for %s\n", id);
+  return queued;
+}
+
+void noteProximitySample(const char *id, int rssi) {
+  if (id == nullptr || id[0] == '\0') return;
   unsigned long now = millis();
   int slot = -1;
   for (int i = 0; i < PROXIMITY_MAX_TRACKED; i++) {
-    if (proximitySamples[i].id == id) { slot = i; break; }
-    if (slot < 0 && proximitySamples[i].id.length() == 0) slot = i;
+    if (strcmp(proximitySamples[i].id, id) == 0) { slot = i; break; }
+    if (slot < 0 && proximitySamples[i].id[0] == '\0') slot = i;
   }
   if (slot < 0) {
     // Reuse the oldest entry when the table is full.
@@ -2138,10 +3886,15 @@ void noteProximitySample(const String &id, int rssi) {
     }
   }
   ProximitySample &sample = proximitySamples[slot];
-  if (sample.id != id) {
-    sample.id = id;
-    sample.count = 0;
-    sample.next = 0;
+  if (strcmp(sample.id, id) != 0) {
+    memset(&sample, 0, sizeof(sample));
+    strncpy(sample.id, id, PROXIMITY_ID_BUF - 1);
+    sample.id[PROXIMITY_ID_BUF - 1] = '\0';
+  }
+  // A long gap while still latched near means the phone left range. The
+  // cooldown stays as it is; only the presence latch and samples reset.
+  if (sample.near && now - sample.lastSeen >= PROXIMITY_OUT_OF_RANGE_MS) {
+    clearProximityPresence(slot, "gap");
   }
   sample.samples[sample.next] = rssi;
   sample.next = (sample.next + 1) % PROXIMITY_RSSI_SAMPLES;
@@ -2154,27 +3907,198 @@ void noteProximitySample(const String &id, int rssi) {
 
   int threshold = proximityRssiThreshold;
   unsigned long cooldown = proximityCooldownMs;
-  if (now < proximityCooldownUntil) return;
-  if (average < threshold) return;
+  if (average < threshold) {
+    sample.streak = 0;
+    if (sample.near && now - sample.lastNearAt >= PROXIMITY_OUT_OF_RANGE_MS) {
+      clearProximityPresence(slot, "weak");
+    } else if (!sample.near) {
+      // Drop old weak samples so the next approach reacts to fresh signal
+      // instead of waiting for a full window of old readings to age out.
+      sample.count = 0;
+      sample.next = 0;
+    }
+    return;
+  }
+  sample.lastNearAt = now;
+  // Already present: stay latched until the phone leaves range. This is what
+  // prevents repeated unlock/lock cycles while the phone stays nearby.
+  if (sample.near) return;
+  sample.streak++;
+  if (sample.streak < PROXIMITY_RSSI_CONFIRM) return;
+  // Re-entry inside the cooldown does not trigger. Keep watching: if the phone
+  // stays in range, it triggers once when the cooldown ends. The live setting
+  // is used so a changed website cooldown takes effect without a reboot.
+  if (sample.unlockedAt != 0 && now - sample.unlockedAt < cooldown) {
+    Serial.printf("PROXIMITY: %s in range but in cooldown (%lu/%lu ms)\n",
+                  id, now - sample.unlockedAt, cooldown);
+    return;
+  }
 
-  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
-  proximityCooldownUntil = now + cooldown;
-  proximityUnlockPending = true;
-  proximityUnlockId = id;
-  if (proximityMutex) xSemaphoreGive(proximityMutex);
-  Serial.printf("PROXIMITY: %s avg RSSI %d >= %d dBm - request unlock\\n",
-                id.c_str(), average, threshold);
+  sample.near = true;
+  sample.unlockedAt = now;
+  sample.cooldownUntil = now + cooldown;
   sample.count = 0;
   sample.next = 0;
+  sample.streak = 0;
+  if (enqueueProximityUnlock(id)) {
+    Serial.printf("PROXIMITY: %s filtered RSSI %d >= %d dBm - queued unlock (cooldown %lu ms)\n",
+                  id, average, threshold, cooldown);
+  } else {
+    Serial.printf("PROXIMITY: %s filtered RSSI %d >= %d dBm - already queued\n",
+                  id, average, threshold);
+  }
+}
+
+// Checks every stored IRK, in both byte orders, regardless of whether the peer
+// has an activeProximity entry. Prefers a matching peer that is already active.
+bool proximityIrkLookupLocked(const char *observed, char *canonical) {
+  if (observed == nullptr || canonical == nullptr) return false;
+  if (strlen(observed) != PROXIMITY_ID_CHARS) return false;
+  int bestIndex = -1;
+  int bestRank = -1;
+  for (int i = 0; i < proximityPeerCount; i++) {
+    if (!proximityPeers[i].hasIrk) continue;
+    if (!rpaMatchesIrkBytes(observed, proximityPeers[i].irk)) continue;
+    int rank = 1; // bonded peer, not named by the cloud policy yet
+    if (csvHasFixed(activeProximityIds, proximityPeers[i].id) ||
+        csvHasFixed(proximityLocalPendingIds, proximityPeers[i].id)) {
+      rank = 3; // active or freshly paired locally
+    } else if (csvHasFixed(disabledProximityIds, proximityPeers[i].id)) {
+      rank = 2; // disabled: still resolve so it is refused as a known phone
+    }
+    if (rank > bestRank) {
+      bestIndex = i;
+      bestRank = rank;
+      if (rank == 3) break;
+    }
+  }
+  if (bestIndex < 0) return false;
+  strncpy(canonical, proximityPeers[bestIndex].id, PROXIMITY_ID_BUF - 1);
+  canonical[PROXIMITY_ID_BUF - 1] = '\0';
+  return true;
+}
+
+bool resolveProximityAddress(const char *observed, char *canonical) {
+  if (observed == nullptr || observed[0] == '\0' || canonical == nullptr) return false;
+  unsigned long now = millis();
+  for (int i = 0; i < PROXIMITY_RESOLVE_CACHE_SIZE; i++) {
+    if (proximityResolveCache[i].observed[0] != '\0' &&
+        strcmp(proximityResolveCache[i].observed, observed) == 0 &&
+        now < proximityResolveCache[i].expiresAt) {
+      strncpy(canonical, proximityResolveCache[i].canonical, PROXIMITY_ID_BUF - 1);
+      canonical[PROXIMITY_ID_BUF - 1] = '\0';
+      return true;
+    }
+  }
+  for (int i = 0; i < PROXIMITY_NEGATIVE_CACHE_SIZE; i++) {
+    if (proximityNegativeCache[i].observed[0] != '\0' &&
+        strcmp(proximityNegativeCache[i].observed, observed) == 0 &&
+        now < proximityNegativeCache[i].expiresAt) return false;
+  }
+
+  bool found = false;
+  lockProximity();
+  for (int i = 0; i < proximityPeerCount; i++) {
+    if (strcmp(proximityPeers[i].id, observed) == 0) {
+      strncpy(canonical, proximityPeers[i].id, PROXIMITY_ID_BUF - 1);
+      canonical[PROXIMITY_ID_BUF - 1] = '\0';
+      found = true;
+      break;
+    }
+  }
+  if (!found && csvHasFixed(activeProximityIds, observed)) {
+    strncpy(canonical, observed, PROXIMITY_ID_BUF - 1);
+    canonical[PROXIMITY_ID_BUF - 1] = '\0';
+    found = true;
+  }
+  if (!found) found = proximityIrkLookupLocked(observed, canonical);
+  unlockProximity();
+
+  if (!found && strlen(observed) == PROXIMITY_ID_CHARS) {
+    // Fallback for a new bond or a missed periodic merge. Never read the bond
+    // store from the BLE host callback: ask the main loop to merge it, then
+    // this RPA resolves on its next advertisement.
+    static unsigned long lastOnDemandBondSyncAt = 0;
+    unsigned long nowBond = millis();
+    if (lastOnDemandBondSyncAt == 0 || nowBond - lastOnDemandBondSyncAt >= 5000UL) {
+      lastOnDemandBondSyncAt = nowBond;
+      proximityBondMergeRequested = true;
+    }
+  }
+
+  if (found) {
+    if (strcmp(canonical, observed) != 0) {
+      Serial.printf("PROXIMITY: resolved rotating RPA %s -> %s\n", observed, canonical);
+    }
+    int slot = 0;
+    unsigned long oldest = (unsigned long)-1;
+    for (int i = 0; i < PROXIMITY_RESOLVE_CACHE_SIZE; i++) {
+      if (proximityResolveCache[i].observed[0] == '\0' ||
+          now >= proximityResolveCache[i].expiresAt) {
+        slot = i;
+        break;
+      }
+      if (proximityResolveCache[i].expiresAt < oldest) {
+        oldest = proximityResolveCache[i].expiresAt;
+        slot = i;
+      }
+    }
+    strncpy(proximityResolveCache[slot].observed, observed, PROXIMITY_ID_BUF - 1);
+    proximityResolveCache[slot].observed[PROXIMITY_ID_BUF - 1] = '\0';
+    strncpy(proximityResolveCache[slot].canonical, canonical, PROXIMITY_ID_BUF - 1);
+    proximityResolveCache[slot].canonical[PROXIMITY_ID_BUF - 1] = '\0';
+    proximityResolveCache[slot].expiresAt = now + PROXIMITY_RESOLVE_CACHE_MS;
+  } else {
+    int slot = 0;
+    unsigned long oldest = (unsigned long)-1;
+    for (int i = 0; i < PROXIMITY_NEGATIVE_CACHE_SIZE; i++) {
+      if (proximityNegativeCache[i].observed[0] == '\0' ||
+          now >= proximityNegativeCache[i].expiresAt) {
+        slot = i;
+        break;
+      }
+      if (proximityNegativeCache[i].expiresAt < oldest) {
+        oldest = proximityNegativeCache[i].expiresAt;
+        slot = i;
+      }
+    }
+    strncpy(proximityNegativeCache[slot].observed, observed, PROXIMITY_ID_BUF - 1);
+    proximityNegativeCache[slot].observed[PROXIMITY_ID_BUF - 1] = '\0';
+    proximityNegativeCache[slot].expiresAt = now + PROXIMITY_RESOLVE_NEGATIVE_MS;
+  }
+  return found;
 }
 
 class ProximityScanCallbacks : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice device) override {
-    if (!proximityBleReady) return;
-    if (proximityPairingActive) return;
-    String id = normalizeBleId(String(device.getAddress().toString().c_str()));
-    if (id.length() == 0 || !proximityIdActive(id)) return;
-    noteProximitySample(id, device.getRSSI());
+    if (!proximityBleReady || proximityPairingActive || proximityScanPauseRequested) return;
+    BLEAddress address = device.getAddress();
+    char observed[PROXIMITY_ID_BUF];
+    if (!formatCompactBleAddress(address, observed)) return;
+    char canonical[PROXIMITY_ID_BUF];
+    if (!resolveProximityAddress(observed, canonical)) {
+      int peerCount = 0;
+      int irkCount = 0;
+      lockProximity();
+      peerCount = proximityPeerCount;
+      for (int i = 0; i < proximityPeerCount; i++) {
+        if (proximityPeers[i].hasIrk) irkCount++;
+      }
+      unlockProximity();
+      char reason[72];
+      snprintf(reason, sizeof(reason),
+               "no matching peer or IRK (peers=%d irks=%d topBits=%d)",
+               peerCount, irkCount, (int)((hexNibble(observed[0]) << 4 | hexNibble(observed[1])) >> 6));
+      logProximityReject(observed, reason);
+      return;
+    }
+    // A disabled phone still resolves to its known identity, but only an
+    // active credential may trigger the door.
+    if (!proximityIdActive(canonical)) {
+      logProximityReject(observed, "resolved but not active");
+      return;
+    }
+    noteProximitySample(canonical, device.getRSSI());
   }
 };
 
@@ -2182,49 +4106,109 @@ void proximityBleTask(void *parameter) {
   (void)parameter;
   BLEScan *scan = BLEDevice::getScan();
   scan->setAdvertisedDeviceCallbacks(new ProximityScanCallbacks(), true);
-  scan->setActiveScan(true);
+  scan->setActiveScan(false);
   scan->setInterval(100);
-  scan->setWindow(60);
+  scan->setWindow(80);
+  unsigned long scanStartedAt = 0;
+  bool wasPaused = false;
   for (;;) {
-    if (proximityPairingActive) {
-      vTaskDelay(pdMS_TO_TICKS(200));
+    if (proximityPairingActive || proximityScanPauseRequested) {
+      if (scan->isScanning()) {
+        scan->stop();
+        scan->clearResults();
+      }
+      proximityScanPaused = true;
+      wasPaused = true;
+      vTaskDelay(pdMS_TO_TICKS(50));
       continue;
     }
-    scan->start(1, false);
-    scan->clearResults();
+    proximityScanPaused = false;
+    if (!scan->isScanning()) {
+      scan->clearResults();
+      if (!scan->start(0, nullptr, false)) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+      } else {
+        scanStartedAt = millis();
+      }
+    }
     unsigned long now = millis();
+    if (wasPaused) {
+      // A scan pause (for example during a TLS handshake) is not the phone
+      // leaving range. Reset the seen time so the gap does not clear presence.
+      wasPaused = false;
+      for (int i = 0; i < PROXIMITY_MAX_TRACKED; i++) {
+        if (proximitySamples[i].id[0] != '\0') proximitySamples[i].lastSeen = now;
+      }
+    }
+    // Restart the scan periodically. NimBLE keeps one result object per unique
+    // advertiser for the whole scan, and rotating phone addresses would grow
+    // that table without bound.
+    if (scanStartedAt != 0 && now - scanStartedAt >= PROXIMITY_SCAN_RESTART_MS) {
+      if (scan->isScanning()) scan->stop();
+      scan->clearResults();
+      if (scan->start(0, nullptr, false)) scanStartedAt = millis();
+      else scanStartedAt = 0;
+      now = millis();
+    }
     for (int i = 0; i < PROXIMITY_MAX_TRACKED; i++) {
-      if (proximitySamples[i].id.length() > 0 &&
+      if (proximitySamples[i].id[0] == '\0') continue;
+      // No advertisement at all for a short gap also means the phone left.
+      if (proximitySamples[i].near &&
+          now - proximitySamples[i].lastSeen >= PROXIMITY_OUT_OF_RANGE_MS) {
+        clearProximityPresence(i, "absent");
+      }
+      // Keep the entry (and its cooldown) until the cooldown is over. Wiping
+      // the slot earlier reset the cooldown and let a quick return unlock too
+      // soon. Only id + RSSI are cleared once both timers are finished.
+      bool cooldownDone = proximitySamples[i].unlockedAt == 0 ||
+        now - proximitySamples[i].unlockedAt >= proximityCooldownMs;
+      if (!proximitySamples[i].near && cooldownDone &&
           now - proximitySamples[i].lastSeen > PROXIMITY_FORGET_MS) {
-        proximitySamples[i].id = "";
-        proximitySamples[i].count = 0;
-        proximitySamples[i].next = 0;
+        memset(&proximitySamples[i], 0, sizeof(ProximitySample));
       }
     }
     vTaskDelay(pdMS_TO_TICKS(PROXIMITY_SCAN_REST_MS));
   }
 }
 
-// Runs on the main loop (core 1). The BLE task only sets a request flag, so the
+// Runs on the main loop (core 1). The BLE task only queues a peer ID, so the
 // relay and display are always driven from the same place as every other unlock.
 void serviceProximityUnlock() {
-  bool pending = false;
-  String id = "";
-  if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
-  if (proximityUnlockPending) {
-    pending = true;
-    id = proximityUnlockId;
-    proximityUnlockPending = false;
-    proximityUnlockId = "";
+  for (;;) {
+    char id[PROXIMITY_ID_BUF];
+    bool pending = false;
+    if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+    if (proximityUnlockCount > 0) {
+      pending = true;
+      strncpy(id, proximityUnlockQueue[proximityUnlockHead], PROXIMITY_ID_BUF - 1);
+      id[PROXIMITY_ID_BUF - 1] = '\0';
+    }
+    if (proximityMutex) xSemaphoreGive(proximityMutex);
+    if (!pending) return;
+
+    if (!proximityIdActive(id)) {
+      lockProximity();
+      popProximityUnlockLocked();
+      unlockProximity();
+      continue;
+    }
+    // Keep the request queued while the relay, Party Mode, enrollment or the
+    // post-enrollment cooldown is busy. Another phone stays in the queue.
+    if (doorUnlocked || relayOn || partyMode || remoteEnrollActive()) return;
+    if (millis() < remoteEnrollCooldownUntil) return;
+
+    lockProximity();
+    // Drop any other queued proximity requests. A phone that arrived while the
+    // door was already open must not unlock it again right after it re-locks.
+    proximityUnlockHead = 0;
+    proximityUnlockTail = 0;
+    proximityUnlockCount = 0;
+    unlockProximity();
+    Serial.printf("PROXIMITY: active phone %s in range - unlocking door.\n", id);
+    queueLocalAccessEvent("proximity", String(id), true);
+    granted(proximityDisplayName(String(id)));
+    return;
   }
-  if (proximityMutex) xSemaphoreGive(proximityMutex);
-  if (!pending) return;
-  if (doorUnlocked || relayOn || partyMode || remoteEnrollActive()) return;
-  if (millis() < remoteEnrollCooldownUntil) return;
-  if (!proximityIdActive(id)) return;
-  Serial.println("PROXIMITY: active phone within 1 metre - unlocking door.");
-  queueLocalAccessEvent("proximity", normalizeBleId(id), true);
-  granted(proximityDisplayName(id));
 }
 
 // ---------------- Cloud-initiated RFID / fingerprint enrollment ----------------
@@ -2264,6 +4248,22 @@ void completeRemoteEnrollment(const String &uid, int sensorTemplateId,
     drawEnrollScreen("ENROLLED!", cardDisplayName(uid).c_str());
     Serial.printf("REMOTE ENROLL: RFID saved %s\n", uid.c_str());
   } else if (commandType == "enroll-proximity") {
+    // Make the freshly paired phone usable at once; the next policy beat also
+    // includes it from the website row that the pairing link just created.
+    // Do not bypass the server allow-list. The heartbeat acknowledgement saves
+    // the phone and its IRK on the server, and the next policy beat adds it.
+    String peerId = normalizeBleId(bleAddress);
+    lockProximity();
+    if (peerId.length() >= 4) {
+      String cleanIrk = normalizeIrkHex(irk);
+      uint8_t irkBytes[16];
+      bool hasIrk = cleanIrk.length() == 32 && irkHexToBytes(cleanIrk, irkBytes);
+      if (upsertProximityPeerFixedLocked(peerId.c_str(), hasIrk ? irkBytes : nullptr, false)) {
+        saveProximityPeersNvsLocked();
+      }
+    }
+    unlockProximity();
+    clearProximityResolveCache();
     rememberCredentialName("prox", bleAddress, enrollLabel);
     drawEnrollScreen("PAIRED!", bleAddress.c_str());
     Serial.printf("REMOTE ENROLL: Bluetooth phone paired %s\n", bleAddress.c_str());
@@ -2360,7 +4360,7 @@ void startRemoteEnrollment(const String &commandId, const String &nonce,
     remoteEnrollPhase = RE_PROXIMITY;
     startProximityPairingMode(pairingCode);
     drawEnrollScreen("PAIRING MODE", "CONNECT PHONE", true, true);
-    Serial.println("REMOTE ENROLL: BLE pairing window open (60 s).");
+    Serial.printf("REMOTE ENROLL: BLE pairing window open (%lu s).\n", (unsigned long)PROXIMITY_PAIR_WINDOW_SECONDS);
   } else {
     remoteEnrollPhase = RE_FP_FIRST;
     drawEnrollScreen("ENROLL MODE", "PLACE FINGER", true, true);
@@ -2374,17 +4374,28 @@ void serviceRemoteEnrollment() {
   unsigned long now = millis();
   uint64_t nowMs = (uint64_t)time(nullptr) * 1000ULL;
 
-  unsigned long timeoutMs = remoteEnroll.commandType == "enroll-proximity"
+  bool isProximityEnroll = (remoteEnroll.commandType == "enroll-proximity");
+  unsigned long timeoutMs = isProximityEnroll
     ? PROXIMITY_PAIR_WINDOW_MS
     : ENROLL_TIMEOUT_MS;
-  if (now - remoteEnroll.startedAt >= timeoutMs ||
-      (remoteEnroll.expiresAtMs > 0 && nowMs > 0 && nowMs >= remoteEnroll.expiresAtMs)) {
+  bool timeExpired = (now - remoteEnroll.startedAt >= timeoutMs) ||
+      (remoteEnroll.expiresAtMs > 0 && nowMs > 0 && nowMs >= remoteEnroll.expiresAtMs);
+  // A proximity pairing that already received the browser write is allowed to
+  // finish its bond wait even if the advertising window has just closed.
+  if (!isProximityEnroll && timeExpired) {
     failRemoteEnrollment("enrollment-timeout");
     return;
   }
 
   // Keep the dashboard's "online" state alive while nobody is at the keypad.
-  if (now - remoteEnroll.lastKeepaliveAt >= ENROLL_KEEPALIVE_MS) {
+  // During the BLE pairing window, pause these beats while a phone is connected
+  // and slow them down otherwise. HTTPS/TLS on core 0 competes with the NimBLE
+  // host task for the same radio and CPU; a beat in flight during Web Bluetooth
+  // GATT discovery can drop the new connection before the browser writes the
+  // pairing code.
+  bool blePairingLinkBusy = isProximityEnroll && proximityBleLinkActive();
+  unsigned long keepaliveMs = isProximityEnroll ? PROXIMITY_PAIR_KEEPALIVE_MS : ENROLL_KEEPALIVE_MS;
+  if (!blePairingLinkBusy && now - remoteEnroll.lastKeepaliveAt >= keepaliveMs) {
     remoteEnroll.lastKeepaliveAt = now;
     lastHeartbeatAttempt = now;
     lastSupabaseHeartbeat = now;
@@ -2392,18 +4403,74 @@ void serviceRemoteEnrollment() {
     now = millis();
   }
 
-  if (remoteEnroll.commandType == "enroll-proximity") {
+  if (isProximityEnroll) {
     bool detected = false;
     String address = "";
-    if (proximityMutex) xSemaphoreTake(proximityMutex, portMAX_DELAY);
+    unsigned long detectedAt = 0;
+    lockProximity();
     if (proximityPairDetected) {
       detected = true;
       address = proximityPairAddress;
+      detectedAt = proximityPairDetectedAt;
     }
-    if (proximityMutex) xSemaphoreGive(proximityMutex);
-    if (!detected) return;
+    unlockProximity();
+    if (!detected) {
+      if (timeExpired) failRemoteEnrollment("enrollment-timeout");
+      return;
+    }
+
+    // The write can arrive before SMP bonding finishes. Wait for the bond
+    // record so the phone's IRK is captured; if the phone refuses bonding,
+    // pair anyway with the observed address as the fallback identity.
+    // Poll the NimBLE bond store at most every 250 ms, not on every loop pass:
+    // each read goes through NVS/flash and must not stall the host task.
+    unsigned long pollNow = millis();
+    if (!remoteEnroll.bondFound &&
+        (remoteEnroll.lastBondPollAt == 0 || pollNow - remoteEnroll.lastBondPollAt >= 250UL)) {
+      remoteEnroll.lastBondPollAt = pollNow;
+      String pollCanonical = "";
+      String pollIrk = "";
+      if (readBondDetails(address, pollCanonical, pollIrk)) {
+        remoteEnroll.bondFound = true;
+        remoteEnroll.bondCanonical = pollCanonical;
+        remoteEnroll.bondIrk = pollIrk;
+        Serial.printf("BLE: bond found for %s -> %s irk=%s\n",
+                      address.c_str(), pollCanonical.c_str(),
+                      pollIrk.length() == 32 ? "yes" : "no");
+      }
+    }
+    String canonical = address;
+    String irk = "";
+    if (remoteEnroll.bondFound) {
+      if (normalizeBleId(remoteEnroll.bondCanonical).length() == 12) canonical = remoteEnroll.bondCanonical;
+      if (remoteEnroll.bondIrk.length() == 32) irk = remoteEnroll.bondIrk;
+    }
+    unsigned long waited = (detectedAt > 0 && millis() >= detectedAt) ? millis() - detectedAt : 0;
+    // Keep the link and the OK reply alive for a moment so the browser can read
+    // the response before the firmware stops pairing and sends the ACK.
+    if (detectedAt == 0 || waited < PROXIMITY_RESPONSE_GRACE_MS) return;
+    if (!remoteEnroll.bondFound && detectedAt > 0 && waited < PROXIMITY_BOND_WAIT_MS) {
+      return;
+    }
+    if (remoteEnroll.bondFound && irk.length() != 32) {
+      Serial.printf("BLE: bond found without IRK for %s (static address phone).\n",
+                    normalizeBleId(canonical).c_str());
+    }
+    if (irk.length() == 32) {
+      lockProximity();
+      proximityPairIrk = irk;
+      unlockProximity();
+      Serial.printf("BLE: pairing captured IRK for %s\n", normalizeBleId(canonical).c_str());
+    } else if (!remoteEnroll.bondFound) {
+      Serial.printf("BLE: no bond/IRK after %lu ms; pairing uses address %s.\n",
+                    waited, normalizeBleId(canonical).c_str());
+    }
     stopProximityPairingMode();
-    completeRemoteEnrollment("", 0, address, "");
+    upsertProximityPeer(canonical, irk, true);
+    Serial.printf("BLE: enrollment saved peer=%s irk=%s\n",
+                  normalizeBleId(canonical).c_str(), irk.length() == 32 ? "yes" : "no");
+    logProximityPeerTable("after-pair");
+    completeRemoteEnrollment("", 0, canonical, irk);
     return;
   }
 
@@ -2567,9 +4634,15 @@ void setup() {
     unsigned long storedCooldown = prefs.getUInt("proxCool", PROXIMITY_COOLDOWN_MS);
     if (storedCooldown >= 5000 && storedCooldown <= 300000) proximityCooldownMs = storedCooldown;
     activeProximityIds = normalizeBleIdCsv(prefs.getString("proxPeers", ""));
+    disabledProximityIds = normalizeBleIdCsv(prefs.getString("proxOff", ""));
+    proximityLocalPendingIds = "";
+    if (prefsReady) prefs.remove("proxPend");
+    loadProximityPeersNvs();
   }
 
   supabaseTlsClient.setCACert(SUPABASE_ROOT_CA);
+  // Cap the TLS handshake so a stalled connect cannot pause BLE scanning for 120 s.
+  supabaseTlsClient.setHandshakeTimeout(10);
 
   proximityMutex = xSemaphoreCreateMutex();
   heartbeatMutex = xSemaphoreCreateMutex();
@@ -2585,6 +4658,8 @@ void setup() {
   // Start Wi-Fi. Local RFID/fingerprint access remains available without cloud.
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
+  // Disable modem sleep so TLS handshakes and keep-alive reads are not delayed.
+  WiFi.setSleep(false);
   WiFi.begin(wifiSSID, wifiPassword);
   Serial.println("WIFI: Connecting; local access remains available.");
 
@@ -2592,6 +4667,8 @@ void setup() {
   // Enter your own current Sinric values later to re-enable the original integration.
   if (sinricCredentialsConfigured()) {
     setupSinricPro();
+  } else if (!SINRIC_PRO_ENABLED) {
+    Serial.println("SINRIC: Disabled to save heap for Supabase TLS (set SINRIC_PRO_ENABLED 1 to enable).");
   } else {
     Serial.println("SINRIC: Credentials not configured; Sinric integration skipped.");
   }
@@ -2599,14 +4676,22 @@ void setup() {
   // Begin NTP setup; heartbeat waits for a valid clock before TLS validation.
   configTime(0, 0, "pool.ntp.org", "time.google.com");
   ntpStarted = true;
+  lastNtpAttemptAt = millis();
 
   // BLE proximity scanning runs on core 0 so the main door loop on core 1 is
   // never blocked. Pairing advertising is started only by a website command.
   setupProximityBle();
   if (proximityBleReady) {
+    logProximityPeerTable("boot");
+    logProximityBondStore("boot");
+    mergeProximityBondIrks("boot");
+    lastProximityBondSyncAt = millis();
     xTaskCreatePinnedToCore(proximityBleTask, "ble-proximity", 6144, nullptr, 1, nullptr, 0);
   }
 
+  Serial.printf("HEAP: boot free=%lu largest=%lu\n",
+                (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
   successBeep(); showHome();
 }
 
@@ -2614,6 +4699,19 @@ void setup() {
 void loop() {
   serviceHeartbeatNetwork();
   serviceProximityUnlock();
+  serviceProximityPairing();
+  serviceProximityBonding();
+  // Merge bonds from every paired phone so a local bond can supply its IRK even
+  // when the cloud policy has not arrived or was lost.
+  if (proximityBleReady && !proximityPairingActive &&
+      millis() - lastProximityBondSyncAt >= 30000UL) {
+    lastProximityBondSyncAt = millis();
+    mergeProximityBondIrks("periodic");
+  }
+  if (proximityBleReady && !proximityPairingActive && proximityBondMergeRequested) {
+    proximityBondMergeRequested = false;
+    if (mergeProximityBondIrks("on-demand") > 0) clearProximityResolveCache();
+  }
   bool wifiConnected = (WiFi.status() == WL_CONNECTED);
 
   // The standby screen shows the connection marker. Redraw it only when the
@@ -2637,12 +4735,26 @@ void loop() {
       SinricPro.handle();
     }
 
-    bool heartbeatDue = heartbeatNow
-      || (pendingRemoteAck.active
-        ? (millis() - lastHeartbeatAttempt >= ACK_RETRY_INTERVAL)
-        : remoteEnrollActive()
-          ? (millis() - lastHeartbeatAttempt >= ENROLL_KEEPALIVE_MS)
-          : (lastSupabaseHeartbeat == 0 || millis() - lastSupabaseHeartbeat >= HEARTBEAT_INTERVAL));
+    // During the BLE pairing window, keep HTTPS traffic away from the radio
+    // while a phone is connected, and slow the keepalive otherwise. A finished
+    // command (pending ACK) is still sent at once so the website sees the
+    // pairing result while the phone link is open.
+    bool blePairingLinkBusy = proximityPairingActive && proximityBleLinkActive();
+    bool heartbeatDue = false;
+    if (!blePairingLinkBusy || pendingRemoteAck.active) {
+      unsigned long keepaliveMs = proximityPairingActive
+        ? PROXIMITY_PAIR_KEEPALIVE_MS : ENROLL_KEEPALIVE_MS;
+      // Backoff gates every retry, including ACK retries, until a valid HTTP
+      // response clears heartbeatNextAttemptAt.
+      if ((long)(millis() - heartbeatNextAttemptAt) >= 0) {
+        heartbeatDue = heartbeatNow
+          || (pendingRemoteAck.active
+            ? (millis() - lastHeartbeatAttempt >= ACK_RETRY_INTERVAL)
+            : remoteEnrollActive()
+              ? (millis() - lastHeartbeatAttempt >= keepaliveMs)
+              : (lastSupabaseHeartbeat == 0 || millis() - lastSupabaseHeartbeat >= HEARTBEAT_INTERVAL));
+      }
+    }
 
     if (heartbeatDue) {
       heartbeatNow = false;

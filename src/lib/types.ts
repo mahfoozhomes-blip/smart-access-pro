@@ -62,6 +62,8 @@ export interface Entrance {
   deletedCardUids?: string[];
   /** Fingerprint slots permanently deleted for this entrance's R307S sensor. */
   deletedFingerprintSlots?: number[];
+  /** BLE identities permanently deleted for this entrance's proximity reader. */
+  deletedProximityIds?: string[];
 }
 
 export type LockState = 'locked' | 'unlocked' | 'unknown';
@@ -107,8 +109,12 @@ export interface Device {
   proximityCooldownMs?: number;
   capabilities: DeviceCapabilities;
   ipAddress?: string | null;
-  /** Last RFID/fingerprint inventory reported by the controller (for reconciliation). */
-  inventory?: { cards: string[]; fingerprints: number[] };
+  /** Last RFID/fingerprint/proximity inventory reported by the controller. */
+  inventory?: {
+    cards: string[];
+    fingerprints: number[];
+    proximity?: Array<{ id: string; irk?: string }>;
+  };
   isDemo: boolean;
   createdAt: string;
 }

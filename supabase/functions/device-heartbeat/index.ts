@@ -72,6 +72,12 @@ function isUuid(value: string): boolean {
 // loses against a row an administrator named.
 const CARD_AUTO_LABEL = /^Controller card\b/i;
 const FINGERPRINT_AUTO_LABEL = /^Fingerprint \d+$/i;
+// Old controller-inventory imports created placeholder phones like
+// "Bluetooth Phone 0B5C". They are never real enrolments and must be removed.
+const PROXIMITY_AUTO_LABEL = /^Bluetooth Phone\b/i;
+// Pairing window on the controller. The command lives longer only so the
+// acknowledgement can still arrive after the window closes.
+const PROXIMITY_PAIR_WINDOW_MS = 90_000;
 
 /**
  * True for a row the controller inventory import created (a placeholder label,
@@ -472,7 +478,13 @@ function readExitTrigger(body: Record<string, unknown>, deviceId: string): Parse
   });
 }
 
-function readInventory(value: unknown): { cards: string[]; fingerprints: number[] } {
+type InventoryProximityPeer = { id: string; irk: string };
+
+function readInventory(value: unknown): {
+  cards: string[];
+  fingerprints: number[];
+  proximity: InventoryProximityPeer[];
+} {
   const source = value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
@@ -489,7 +501,37 @@ function readInventory(value: unknown): { cards: string[]; fingerprints: number[
     .filter((item) => Number.isInteger(item) && item >= 1 && item <= 127)
     .slice(0, 127);
 
-  return { cards: [...new Set(cards)], fingerprints: [...new Set(fingerprints)] };
+  const proximityById = new Map<string, string>();
+  const addPeer = (rawId: unknown, rawIrk: unknown) => {
+    const id = normalizeBleId(rawId);
+    if (id.length < 4) return;
+    const irk = String(rawIrk ?? "").trim().toUpperCase().replace(/[^0-9A-F]/g, "");
+    const cleanIrk = /^[0-9A-F]{32}$/.test(irk) ? irk : "";
+    if (!proximityById.has(id) || cleanIrk) proximityById.set(id, cleanIrk);
+  };
+  const rawProximity = source.proximity;
+  if (typeof rawProximity === "string") {
+    for (const entry of rawProximity.split(",").slice(0, 128)) {
+      const equals = entry.indexOf("=");
+      if (equals < 0) {
+        addPeer(entry, "");
+      } else {
+        addPeer(entry.slice(0, equals), entry.slice(equals + 1));
+      }
+    }
+  } else if (Array.isArray(rawProximity)) {
+    for (const entry of rawProximity.slice(0, 128)) {
+      if (!entry || typeof entry !== "object") continue;
+      const item = entry as Record<string, unknown>;
+      addPeer(item.id ?? item.bleAddress ?? item.bleId, item.irk);
+    }
+  }
+
+  return {
+    cards: [...new Set(cards)],
+    fingerprints: [...new Set(fingerprints)],
+    proximity: [...proximityById.entries()].map(([id, irk]) => ({ id, irk })),
+  };
 }
 
 // Credentials an administrator deleted for good. The dashboard stores them on
@@ -499,9 +541,11 @@ function readInventory(value: unknown): { cards: string[]; fingerprints: number[
 function readTombstones(record: Record<string, unknown>): {
   cards: Set<string>;
   fingerprints: Set<number>;
+  proximity: Set<string>;
 } {
   const cards = new Set<string>();
   const fingerprints = new Set<number>();
+  const proximity = new Set<string>();
 
   if (Array.isArray(record.deletedCardUids)) {
     for (const value of record.deletedCardUids) {
@@ -517,7 +561,14 @@ function readTombstones(record: Record<string, unknown>): {
     }
   }
 
-  return { cards, fingerprints };
+  if (Array.isArray(record.deletedProximityIds)) {
+    for (const value of record.deletedProximityIds) {
+      const id = normalizeBleId(value);
+      if (id.length >= 4) proximity.add(id);
+    }
+  }
+
+  return { cards, fingerprints, proximity };
 }
 
 // The cleanup queue only needs a query builder. Keeping the parameter
@@ -533,6 +584,154 @@ type AdminClient = { from: (table: string) => any };
  * denied") and made the automatic cleanup delete the template seconds after it
  * was written, which then showed up as an unknown finger at the sensor.
  */
+function formatProximityDisplayAddress(value: unknown): string {
+  const raw = String(value ?? "").trim().toUpperCase().slice(0, 64);
+  const compact = normalizeBleId(raw);
+  if (/^[0-9A-F]{12}$/.test(compact) && !raw.includes(":")) {
+    return compact.match(/.{2}/g)!.join(":");
+  }
+  return raw;
+}
+
+async function liftProximityTombstone(
+  admin: AdminClient,
+  entranceId: string,
+  bleId: string,
+  nowIso: string,
+): Promise<void> {
+  const normalized = normalizeBleId(bleId);
+  if (!entranceId || normalized.length < 4) return;
+  const { data, error } = await admin
+    .from("app_records")
+    .select("payload")
+    .eq("collection_name", "entrances")
+    .eq("record_id", entranceId)
+    .maybeSingle();
+  if (error || !data) return;
+  const payload = (data.payload ?? {}) as Record<string, unknown>;
+  if (!Array.isArray(payload.deletedProximityIds)) return;
+  const before = payload.deletedProximityIds
+    .map((value: unknown) => normalizeBleId(value))
+    .filter(Boolean);
+  const after = before.filter((value: string) => value !== normalized);
+  if (after.length === before.length) return;
+  const { error: updateError } = await admin
+    .from("app_records")
+    .update({
+      payload: { ...payload, deletedProximityIds: after },
+      updated_at: nowIso,
+    })
+    .eq("collection_name", "entrances")
+    .eq("record_id", entranceId);
+  if (updateError) console.error("Proximity tombstone lift failed:", updateError);
+}
+
+/**
+ * Persists an enrolled phone from its heartbeat acknowledgement. The pairing
+ * link page also finalizes the link, but it may be closed before it polls the
+ * result; saving here guarantees the phone appears under Manage Proximity and
+ * its IRK reaches the next policy beat.
+ */
+async function saveProximityCredentialFromAck(
+  admin: AdminClient,
+  options: {
+    commandRow: { owner_uid?: unknown; entrance_id?: unknown } | null;
+    command: Record<string, unknown>;
+    bleAddress: string;
+    irk: string;
+    nowIso: string;
+  },
+): Promise<void> {
+  const { commandRow, command, bleAddress, irk, nowIso } = options;
+  const normalizedId = normalizeBleId(bleAddress);
+  if (normalizedId.length < 4) return;
+  const proximityId = `prox_${normalizedId}`;
+  const { data: existingRow, error: existingError } = await admin
+    .from("app_records")
+    .select("payload")
+    .eq("collection_name", "proximityCredentials")
+    .eq("record_id", proximityId)
+    .maybeSingle();
+  if (existingError) console.error("Proximity credential lookup failed:", existingError);
+  const existing = (existingRow?.payload ?? null) as Record<string, unknown> | null;
+  const existingIrkRaw = typeof existing?.irk === "string"
+    ? existing.irk.trim().toUpperCase().replace(/[^0-9A-F]/g, "")
+    : "";
+  const finalIrk = /^[0-9A-F]{32}$/.test(irk)
+    ? irk
+    : (/^[0-9A-F]{32}$/.test(existingIrkRaw) ? existingIrkRaw : "");
+  const entranceId = String(
+    command.entranceId ?? commandRow?.entrance_id ?? existing?.entranceId ?? "",
+  );
+  const record: Record<string, unknown> = {
+    proximityId,
+    bleAddress: formatProximityDisplayAddress(bleAddress),
+    ...(finalIrk ? { irk: finalIrk } : {}),
+    label: String(command.label ?? command.assignedName ?? existing?.label ?? "Bluetooth Phone").slice(0, 80),
+    assignedUserId: typeof command.assignedUserId === "string" && command.assignedUserId
+      ? command.assignedUserId
+      : (existing?.assignedUserId ?? null),
+    assignedName: String(command.assignedName ?? existing?.assignedName ?? "Unassigned").slice(0, 120),
+    role: String(command.role ?? existing?.role ?? "tenant"),
+    entranceId,
+    registeredAt: typeof existing?.registeredAt === "string" && existing.registeredAt
+      ? existing.registeredAt
+      : nowIso,
+    enabled: true,
+    suspendedForAccess: false,
+    source: "device",
+  };
+  const ownerUid = typeof commandRow?.owner_uid === "string"
+    ? commandRow.owner_uid
+    : (typeof command.ownerUid === "string" ? command.ownerUid : null);
+  const { error: saveError } = await admin
+    .from("app_records")
+    .upsert(
+      {
+        collection_name: "proximityCredentials",
+        record_id: proximityId,
+        owner_uid: ownerUid,
+        entrance_id: entranceId || null,
+        payload: record,
+        updated_at: nowIso,
+      },
+      { onConflict: "collection_name,record_id" },
+    );
+  if (saveError) {
+    console.error("Proximity credential save from heartbeat failed:", saveError);
+    return;
+  }
+  await liftProximityTombstone(admin, entranceId, normalizedId, nowIso);
+
+  const linkId = typeof command.linkId === "string" ? command.linkId : "";
+  if (!linkId) return;
+  const { data: linkRow, error: linkError } = await admin
+    .from("app_records")
+    .select("payload")
+    .eq("collection_name", "proximityEnrollLinks")
+    .eq("record_id", linkId)
+    .maybeSingle();
+  if (linkError || !linkRow?.payload) return;
+  const link = linkRow.payload as Record<string, unknown>;
+  if (link.status === "consumed") return;
+  await admin
+    .from("app_records")
+    .update({
+      payload: {
+        ...link,
+        status: "consumed",
+        consumedAt: nowIso,
+        bleAddress: record.bleAddress,
+        proximityId,
+        commandId: String(command.commandId ?? link.commandId ?? ""),
+        irk: finalIrk || null,
+      },
+      updated_at: nowIso,
+    })
+    .eq("collection_name", "proximityEnrollLinks")
+    .eq("record_id", linkId);
+}
+
 async function liftEntranceTombstones(
   admin: AdminClient,
   options: { entranceId: string; uid?: string; slot?: number; nowIso: string },
@@ -610,8 +809,12 @@ async function queueTombstonedHardwareCleanup(
     ownerUid: string;
     entranceId: string;
     nowIso: string;
-    tombstones: { cards: Set<string>; fingerprints: Set<number> };
-    inventory: { cards: string[]; fingerprints: number[] };
+    tombstones: { cards: Set<string>; fingerprints: Set<number>; proximity: Set<string> };
+    inventory: {
+      cards: string[];
+      fingerprints: number[];
+      proximity: Array<{ id: string; irk: string }>;
+    };
     capabilities: Record<string, unknown>;
   },
 ): Promise<void> {
@@ -620,6 +823,7 @@ async function queueTombstonedHardwareCleanup(
   // Firmware without remote deletion would only accumulate failed commands.
   const canDeleteCards = capabilities.rfidEnrollment === true;
   const canDeleteFingerprints = capabilities.fingerprintEnrollment === true;
+  const canDeleteProximity = capabilities.proximityEnrollment !== false;
 
   const cardUids = canDeleteCards
     ? inventory.cards.filter((uid) => tombstones.cards.has(uid)).slice(0, 8)
@@ -627,7 +831,10 @@ async function queueTombstonedHardwareCleanup(
   const fingerprintSlots = canDeleteFingerprints
     ? inventory.fingerprints.filter((slot) => tombstones.fingerprints.has(slot)).slice(0, 8)
     : [];
-  if (cardUids.length === 0 && fingerprintSlots.length === 0) return;
+  const proximityIds = canDeleteProximity
+    ? inventory.proximity.map((peer) => peer.id).filter((id) => tombstones.proximity.has(id)).slice(0, 8)
+    : [];
+  if (cardUids.length === 0 && fingerprintSlots.length === 0 && proximityIds.length === 0) return;
 
   // A command that was created moments ago is (or will be) delivered by an
   // earlier beat. Re-queueing on every 250 ms beat would flood the controller
@@ -660,16 +867,23 @@ async function queueTombstonedHardwareCleanup(
     } else if (commandType === "delete-fingerprint") {
       const slot = Number(payload.sensorTemplateId);
       if (Number.isInteger(slot)) queued.add(`fp:${slot}`);
+    } else if (commandType === "delete-proximity") {
+      const id = normalizeBleId(payload.bleAddress ?? payload.bleId);
+      if (id.length >= 4) queued.add(`prox:${id}`);
     }
   }
 
   const expiresAt = new Date(Date.parse(nowIso) + 120_000).toISOString();
   const command = (
-    kind: "rfid" | "fingerprint",
-    target: { uid?: string; sensorTemplateId?: number },
+    kind: "rfid" | "fingerprint" | "proximity",
+    target: { uid?: string; sensorTemplateId?: number; bleAddress?: string },
   ): Record<string, unknown> => {
     const commandId = `cmd_${crypto.randomUUID().replaceAll("-", "").toUpperCase()}`;
-    const commandType = kind === "rfid" ? "delete-rfid" : "delete-fingerprint";
+    const commandType = kind === "rfid"
+      ? "delete-rfid"
+      : kind === "fingerprint"
+        ? "delete-fingerprint"
+        : "delete-proximity";
     return {
       commandId,
       deviceId,
@@ -690,6 +904,7 @@ async function queueTombstonedHardwareCleanup(
       errorCode: null,
       uid: kind === "rfid" ? target.uid ?? null : null,
       sensorTemplateId: kind === "fingerprint" ? target.sensorTemplateId ?? null : null,
+      bleAddress: kind === "proximity" ? target.bleAddress ?? null : null,
       isDemo: false,
     };
   };
@@ -719,6 +934,18 @@ async function queueTombstonedHardwareCleanup(
       updated_at: nowIso,
     });
   }
+  for (const id of proximityIds) {
+    if (queued.has(`prox:${id}`)) continue;
+    const payload = command("proximity", { bleAddress: id });
+    rows.push({
+      collection_name: "enrollmentCommands",
+      record_id: payload.commandId,
+      owner_uid: ownerUid,
+      entrance_id: entranceId,
+      payload,
+      updated_at: nowIso,
+    });
+  }
 
   if (rows.length === 0) return;
 
@@ -731,6 +958,7 @@ async function queueTombstonedHardwareCleanup(
     deviceId,
     cards: cardUids.length,
     fingerprints: fingerprintSlots.length,
+    proximity: proximityIds.length,
     queued: rows.length,
   });
 }
@@ -1152,6 +1380,11 @@ Deno.serve(async (req: Request) => {
             ...pending,
             deliveredAt: nowIso,
             deliveryNonce: nonce,
+            ...(commandType === "enroll-proximity"
+              ? {
+                pairingWindowExpiresAt: new Date(now.getTime() + PROXIMITY_PAIR_WINDOW_MS).toISOString(),
+              }
+              : {}),
           };
 
           const { data: claimed, error: claimError } = await admin
@@ -1250,6 +1483,10 @@ Deno.serve(async (req: Request) => {
     const proximityLabels = new Map<string, string>();
     const activeProximityIds = new Set<string>();
     const disabledProximityIds = new Set<string>();
+    // Persisted IRKs keyed by the canonical BLE identity. Sent on every beat so
+    // the controller can resolve rotating phone RPAs after a reboot, reflash or
+    // NVS reset without pairing the phone again.
+    const proximityIrkById = new Map<string, string>();
     // Credentials the backend knows are revoked: switched off, suspended by an
     // access revoke, permanently deleted, or attached to a revoked person. The
     // controller reports every refusal as a plain denial, so this is what lets
@@ -1314,7 +1551,11 @@ Deno.serve(async (req: Request) => {
 
         const tombstones = tombstonesUsable
           ? readTombstones((entranceRecord?.payload ?? {}) as Record<string, unknown>)
-          : { cards: new Set<string>(), fingerprints: new Set<number>() };
+          : {
+            cards: new Set<string>(),
+            fingerprints: new Set<number>(),
+            proximity: new Set<string>(),
+          };
         const inventory = readInventory(body.inventory);
         // Never import a credential the administrator deleted permanently, even
         // while the controller's inventory report is still stale. Without the
@@ -1336,7 +1577,21 @@ Deno.serve(async (req: Request) => {
           );
           throw new Error("Credential policy lookup failed");
         }
-        const proximityRows = (proximityResult.data ?? []) as CredentialRow[];
+        let proximityRows = (proximityResult.data ?? []) as CredentialRow[];
+        // Remove placeholder phones left by older inventory imports. A real
+        // enrolment always carries the user and label from its pairing link.
+        const staleProximityRowIds = proximityRows
+          .filter((row) => looksControllerImported((row.payload ?? {}) as Record<string, unknown>, PROXIMITY_AUTO_LABEL))
+          .map((row) => row.record_id);
+        if (staleProximityRowIds.length > 0) {
+          const { error: staleProximityError } = await admin
+            .from("app_records")
+            .delete()
+            .eq("collection_name", "proximityCredentials")
+            .in("record_id", staleProximityRowIds);
+          if (staleProximityError) console.error("Phantom proximity cleanup failed:", staleProximityError);
+          proximityRows = proximityRows.filter((row) => !staleProximityRowIds.includes(row.record_id));
+        }
 
         type CredentialRow = {
           record_id: string;
@@ -1395,6 +1650,35 @@ Deno.serve(async (req: Request) => {
           (key) => tombstones.fingerprints.delete(Number(key)),
           FINGERPRINT_AUTO_LABEL,
         );
+        liftStaleMarkers(
+          proximityRows,
+          (payload) => normalizeBleId(payload.bleAddress ?? payload.bleId ?? payload.irk),
+          (key) => tombstones.proximity.has(key),
+          (key) => tombstones.proximity.delete(key),
+          PROXIMITY_AUTO_LABEL,
+        );
+
+        // A deleted phone's row must leave the dashboard immediately too. The
+        // tombstone blocks re-import and the cleanup queue below erases its bond
+        // and NVS peer from the controller.
+        const tombstonedProximityRowIds = proximityRows
+          .filter((row) => {
+            const payload = (row.payload ?? {}) as Record<string, unknown>;
+            const id = normalizeBleId(payload.bleAddress ?? payload.bleId ?? payload.irk);
+            return id.length >= 4 && tombstones.proximity.has(id);
+          })
+          .map((row) => row.record_id);
+        if (tombstonedProximityRowIds.length > 0) {
+          const { error: staleTombstoneProximityError } = await admin
+            .from("app_records")
+            .delete()
+            .eq("collection_name", "proximityCredentials")
+            .in("record_id", tombstonedProximityRowIds);
+          if (staleTombstoneProximityError) {
+            console.error("Tombstoned proximity cleanup failed:", staleTombstoneProximityError);
+          }
+          proximityRows = proximityRows.filter((row) => !tombstonedProximityRowIds.includes(row.record_id));
+        }
 
         if (markersLifted) {
           const { error: liftError } = await admin
@@ -1404,6 +1688,7 @@ Deno.serve(async (req: Request) => {
                 ...(entranceRecord?.payload ?? {}),
                 deletedCardUids: [...tombstones.cards],
                 deletedFingerprintSlots: [...tombstones.fingerprints],
+                deletedProximityIds: [...tombstones.proximity],
               },
               updated_at: nowIso,
             })
@@ -1768,6 +2053,56 @@ Deno.serve(async (req: Request) => {
           });
         }
 
+        // Proximity rows whose owner no longer exists (deleted profile and no
+        // matching tenancy) are orphaned. Remove them from the database and mark
+        // the BLE identity deleted so the controller bond/NVS copy is erased by
+        // the automatic cleanup queue. Skipped when a lookup failed so a
+        // transient database error can never delete a live phone.
+        if (!assigneeLookupFailed && !tenancyLookupFailed) {
+          const orphanProximityRows = proximityRows.filter((row) => {
+            const payload = (row.payload ?? {}) as Record<string, unknown>;
+            const assigned = String(payload.assignedUserId ?? '').trim();
+            if (!assigned) return false;
+            return !profilesById.has(assigned) && !tenantPayloads.has(assigned);
+          });
+          if (orphanProximityRows.length > 0) {
+            const orphanIds = orphanProximityRows.map((row) => {
+              const payload = (row.payload ?? {}) as Record<string, unknown>;
+              return normalizeBleId(payload.bleAddress ?? payload.bleId ?? payload.irk);
+            }).filter((id) => id.length >= 4);
+            const orphanRowIds = orphanProximityRows.map((row) => row.record_id);
+            const { error: orphanDeleteError } = await admin
+              .from("app_records")
+              .delete()
+              .eq("collection_name", "proximityCredentials")
+              .in("record_id", orphanRowIds);
+            if (orphanDeleteError) {
+              console.error("Orphan proximity cleanup failed:", orphanDeleteError);
+            } else {
+              proximityRows = proximityRows.filter((row) => !orphanRowIds.includes(row.record_id));
+              for (const id of orphanIds) tombstones.proximity.add(id);
+              if (tombstonesUsable && orphanIds.length > 0) {
+                const { error: markerError } = await admin
+                  .from("app_records")
+                  .update({
+                    payload: {
+                      ...(entranceRecord?.payload ?? {}),
+                      deletedProximityIds: [...tombstones.proximity],
+                    },
+                    updated_at: nowIso,
+                  })
+                  .eq("collection_name", "entrances")
+                  .eq("record_id", entranceId);
+                if (markerError) console.error("Orphan proximity marker write failed:", markerError);
+              }
+              console.log("Removed orphaned proximity credentials for deleted users:", {
+                deviceId,
+                ids: orphanIds,
+              });
+            }
+          }
+        }
+
         // Strict authorization: only credentials that exist in the active/enrolled
         // list AND belong to an active, non-revoked person (or are unassigned but
         // enabled) may unlock. Everything else — deleted, disabled, revoked,
@@ -1838,6 +2173,47 @@ Deno.serve(async (req: Request) => {
           activeCardUids.add(uid);
         }
 
+        // Backfill a missing IRK onto an existing enrolled phone. Never create a
+        // new proximityCredentials row from controller inventory: the NimBLE
+        // bond store can hold stale or non-enrolled phones and that is how
+        // phantom rows such as "Bluetooth Phone 0B5C" appeared. Real enrolments
+        // are saved by the pairing link and by the heartbeat acknowledgement.
+        if (tombstonesUsable && inventory.proximity.length > 0) {
+          const proximityRowsById = new Map<string, CredentialRow>();
+          const proximityRowsByIrk = new Map<string, CredentialRow>();
+          for (const row of proximityRows) {
+            const payload = (row.payload ?? {}) as Record<string, unknown>;
+            const id = normalizeBleId(payload.bleAddress ?? payload.bleId ?? payload.irk);
+            if (id) proximityRowsById.set(id, row);
+            const irk = String(payload.irk ?? "").trim().toUpperCase().replace(/[^0-9A-F]/g, "");
+            if (/^[0-9A-F]{32}$/.test(irk)) proximityRowsByIrk.set(irk, row);
+          }
+          for (const peer of inventory.proximity.slice(0, 128)) {
+            if (peer.id.length < 4 || tombstones.proximity.has(peer.id)) continue;
+            const existingRow = proximityRowsById.get(peer.id) ??
+              (peer.irk ? proximityRowsByIrk.get(peer.irk) : undefined);
+            if (!existingRow) continue;
+            const payload = (existingRow.payload ?? {}) as Record<string, unknown>;
+            const currentIrk = String(payload.irk ?? "").trim().toUpperCase().replace(/[^0-9A-F]/g, "");
+            if (peer.irk && currentIrk !== peer.irk) {
+              const nextPayload = { ...payload, irk: peer.irk };
+              const { error: irkError } = await admin
+                .from("app_records")
+                .update({ payload: nextPayload, updated_at: nowIso })
+                .eq("collection_name", "proximityCredentials")
+                .eq("record_id", existingRow.record_id);
+              if (irkError) {
+                console.error("Proximity IRK backfill failed:", irkError);
+              } else {
+                existingRow.payload = nextPayload;
+                proximityRowsByIrk.set(peer.irk, existingRow);
+                const existingId = normalizeBleId(nextPayload.bleAddress ?? nextPayload.bleId ?? peer.id);
+                if (existingId) proximityRowsById.set(existingId, existingRow);
+              }
+            }
+          }
+        }
+
         // Bluetooth proximity: only rows that are enabled and belong to an active
         // person are sent to the controller. Revoked, disabled and unregistered
         // phones are simply absent from activeProximity, so the controller ignores
@@ -1849,6 +2225,8 @@ Deno.serve(async (req: Request) => {
           if (!id) continue;
           const label = credentialDisplayName(payload, /^Bluetooth\b/i);
           if (label) proximityLabels.set(id, label);
+          const irk = String(payload.irk ?? '').trim().toUpperCase().replace(/[^0-9A-F]/g, '');
+          if (/^[0-9A-F]{32}$/.test(irk)) proximityIrkById.set(id, irk);
           const assignedUserId = String(payload.assignedUserId ?? '');
           const assigneeRevoked = Boolean(assignedUserId) && !activeSubjectIds.has(assignedUserId);
           if (assigneeRevoked || payload.enabled === false) {
@@ -2157,7 +2535,7 @@ Deno.serve(async (req: Request) => {
       ) {
         const { data: commandRecord, error: commandReadError } = await admin
           .from("app_records")
-          .select("payload")
+          .select("payload,owner_uid,entrance_id")
           .eq("collection_name", collection)
           .eq("record_id", commandId)
           .maybeSingle();
@@ -2185,9 +2563,10 @@ Deno.serve(async (req: Request) => {
           const bleAddress = typeof a.bleAddress === "string"
             ? a.bleAddress.trim().toUpperCase().slice(0, 64)
             : "";
-          const irk = typeof a.irk === "string"
-            ? a.irk.trim().toUpperCase().slice(0, 128)
+          const irkRaw = typeof a.irk === "string"
+            ? a.irk.trim().toUpperCase().replace(/[^0-9A-F]/g, "")
             : "";
+          const irk = /^[0-9A-F]{32}$/.test(irkRaw) ? irkRaw : "";
 
           const templateId = Number(a.sensorTemplateId);
           const validTemplateId = Number.isInteger(templateId) &&
@@ -2250,6 +2629,23 @@ Deno.serve(async (req: Request) => {
           }
 
           acknowledgementAccepted = !!changed;
+          if (
+            acknowledgementAccepted &&
+            commandType === "enroll-proximity" &&
+            result === "success"
+          ) {
+            try {
+              await saveProximityCredentialFromAck(admin, {
+                commandRow: commandRecord as { owner_uid?: unknown; entrance_id?: unknown } | null,
+                command: updatedCommand,
+                bleAddress,
+                irk,
+                nowIso,
+              });
+            } catch (saveError) {
+              console.error("Proximity credential save from heartbeat failed:", saveError);
+            }
+          }
         } else if (validAck) {
           const expiredCommand = {
             ...command,
@@ -2313,10 +2709,10 @@ Deno.serve(async (req: Request) => {
       // the website re-locks the door within one heartbeat.
       partyMode: updatedDevice.partyMode === true,
       proximityRssiThreshold: (() => {
-        const configured = Number(updatedDevice.proximityRssiThreshold ?? -62);
+        const configured = Number(updatedDevice.proximityRssiThreshold ?? -77);
         return Number.isFinite(configured)
           ? Math.min(-30, Math.max(-90, Math.round(configured)))
-          : -62;
+          : -77;
       })(),
       proximityCooldownMs: (() => {
         const configured = Number(updatedDevice.proximityCooldownMs ?? 30000);
@@ -2345,6 +2741,9 @@ Deno.serve(async (req: Request) => {
             allowedCards: allowedCards.join(","),
             activeProximity: [...activeProximityIds].join(","),
             disabledProximity: [...disabledProximityIds].join(","),
+            proximityIrks: [...proximityIrkById.entries()]
+              .map(([id, irk]) => `${id}=${irk}`)
+              .join(","),
           },
         }
         : {}),

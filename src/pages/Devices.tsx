@@ -225,7 +225,7 @@ function blankDevice(): Device {
       fingerprintEnrollment: true,
       proximityEnrollment: true,
     },
-    proximityRssiThreshold: -62,
+    proximityRssiThreshold: -77,
     proximityCooldownMs: 30000,
     ipAddress: null,
     isDemo: false,
@@ -295,7 +295,7 @@ function DeviceForm({
       );
       const proximityRssiThreshold = Math.min(
         -30,
-        Math.max(-90, Math.round(Number(draft.proximityRssiThreshold ?? -62))),
+        Math.max(-90, Math.round(Number(draft.proximityRssiThreshold ?? -77))),
       );
       const proximityCooldownMs = Math.min(
         300000,
@@ -432,7 +432,7 @@ function DeviceForm({
         <Field
           label="Proximity RSSI threshold (dBm)"
           htmlFor="dev-prox-rssi"
-          hint="About -60 to -65 dBm for 1 metre. A stronger signal is a higher number."
+          hint="About -75 to -80 dBm for 3 to 4 metres. A stronger signal is a higher number."
         >
           <Input
             id="dev-prox-rssi"
@@ -440,7 +440,7 @@ function DeviceForm({
             min={-90}
             max={-30}
             step={1}
-            value={draft.proximityRssiThreshold ?? -62}
+            value={draft.proximityRssiThreshold ?? -77}
             onChange={(e) =>
               setDraft({ ...draft, proximityRssiThreshold: Number(e.target.value) })
             }

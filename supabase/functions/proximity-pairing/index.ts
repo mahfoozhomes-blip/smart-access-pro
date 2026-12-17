@@ -8,6 +8,10 @@ const corsHeaders = {
 
 const SERVICE_UUID = "12345678-1234-1234-1234-1234567890AB";
 const CHARACTERISTIC_UUID = "12345678-1234-1234-1234-1234567890AC";
+// Keep the UI countdown and the controller window on the same duration.
+const PAIRING_WINDOW_MS = 90_000;
+// Extra time for the bond/IRK wait and acknowledgement after the window closes.
+const PROXIMITY_COMMAND_TTL_MS = 120_000;
 
 function reply(
   data: unknown,
@@ -203,16 +207,38 @@ async function finalizeLink(
   const proximityId = `prox_${normalizeBleId(bleAddress)}`;
   const assignedUserId = typeof link.assignedUserId === "string" ? link.assignedUserId : "";
   const extendsAccess = await assigneeActive(admin, assignedUserId);
+  const irkRaw = typeof command.irk === "string"
+    ? command.irk.trim().toUpperCase().replace(/[^0-9A-F]/g, "")
+    : "";
+  // Keep an IRK already stored for this phone (for example from the heartbeat
+  // inventory) when a repeat acknowledgement does not carry it again.
+  const { data: existingRow } = await admin
+    .from("app_records")
+    .select("payload")
+    .eq("collection_name", "proximityCredentials")
+    .eq("record_id", proximityId)
+    .maybeSingle();
+  const existing = (existingRow?.payload ?? null) as Record<string, unknown> | null;
+  const existingIrkRaw = typeof existing?.irk === "string"
+    ? existing.irk.trim().toUpperCase().replace(/[^0-9A-F]/g, "")
+    : "";
+  const irk = /^[0-9A-F]{32}$/.test(irkRaw)
+    ? irkRaw
+    : (/^[0-9A-F]{32}$/.test(existingIrkRaw) ? existingIrkRaw : undefined);
+  const entranceId = String(link.entranceId ?? existing?.entranceId ?? "");
+  const registeredAt = typeof existing?.registeredAt === "string" && existing.registeredAt
+    ? existing.registeredAt
+    : nowIso;
   const record: Record<string, unknown> = {
     proximityId,
     bleAddress,
-    irk: typeof command.irk === "string" && command.irk ? command.irk : undefined,
-    label: String(link.label ?? link.assignedName ?? "Bluetooth Phone").slice(0, 80),
+    ...(irk ? { irk } : {}),
+    label: String(link.label ?? link.assignedName ?? existing?.label ?? "Bluetooth Phone").slice(0, 80),
     assignedUserId: assignedUserId || null,
-    assignedName: String(link.assignedName ?? "Unassigned").slice(0, 120),
-    role: String(link.role ?? "tenant"),
-    entranceId: String(link.entranceId ?? ""),
-    registeredAt: nowIso,
+    assignedName: String(link.assignedName ?? existing?.assignedName ?? "Unassigned").slice(0, 120),
+    role: String(link.role ?? existing?.role ?? "tenant"),
+    entranceId,
+    registeredAt,
     enabled: extendsAccess,
     suspendedForAccess: !extendsAccess,
     source: "device",
@@ -234,6 +260,33 @@ async function finalizeLink(
     throw new PairingError("The phone paired, but saving it failed. Try again.", 500, "save-failed");
   }
 
+  // Re-pairing a phone lifts its permanent-delete marker so the heartbeat
+  // inventory may list it again.
+  if (entranceId) {
+    const normalizedId = normalizeBleId(bleAddress);
+    const { data: entranceRow } = await admin
+      .from("app_records")
+      .select("payload")
+      .eq("collection_name", "entrances")
+      .eq("record_id", entranceId)
+      .maybeSingle();
+    const entrancePayload = (entranceRow?.payload ?? null) as Record<string, unknown> | null;
+    const deleted = Array.isArray(entrancePayload?.deletedProximityIds)
+      ? entrancePayload.deletedProximityIds.map((value) => normalizeBleId(value)).filter(Boolean)
+      : [];
+    const nextDeleted = deleted.filter((value) => value !== normalizedId);
+    if (entrancePayload && nextDeleted.length !== deleted.length) {
+      await admin
+        .from("app_records")
+        .update({
+          payload: { ...entrancePayload, deletedProximityIds: nextDeleted },
+          updated_at: nowIso,
+        })
+        .eq("collection_name", "entrances")
+        .eq("record_id", entranceId);
+    }
+  }
+
   const consumedPayload = {
     ...link,
     status: "consumed",
@@ -241,7 +294,7 @@ async function finalizeLink(
     bleAddress,
     proximityId,
     commandId: String(command.commandId ?? link.commandId ?? ""),
-    irk: typeof command.irk === "string" && command.irk ? command.irk : null,
+    irk: irk ?? null,
   };
   const consumeUpdate = await admin
     .from("app_records")
@@ -279,6 +332,18 @@ async function readCommand(
     return null;
   }
   return (data?.payload ?? null) as Record<string, unknown> | null;
+}
+
+// Return the end of the actual controller pairing window, not the longer
+// command TTL that also covers the acknowledgement grace period.
+function pairingWindowDeadline(command: Record<string, unknown> | null): string {
+  const stored = Date.parse(String(command?.pairingWindowExpiresAt ?? ""));
+  if (Number.isFinite(stored)) return new Date(stored).toISOString();
+  const delivered = Date.parse(String(command?.deliveredAt ?? ""));
+  if (Number.isFinite(delivered)) {
+    return new Date(delivered + PAIRING_WINDOW_MS).toISOString();
+  }
+  return new Date(Date.now() + PAIRING_WINDOW_MS).toISOString();
 }
 
 Deno.serve(async (req: Request) => {
@@ -356,7 +421,7 @@ Deno.serve(async (req: Request) => {
         );
       }
 
-      // Reuse the current command while its 60 second window is still open, so
+      // Reuse the current command while its 90 second window is still open, so
       // refreshing the page does not restart the controller unnecessarily.
       const existingCommandId = typeof link.commandId === "string" ? link.commandId : "";
       if (existingCommandId) {
@@ -372,7 +437,7 @@ Deno.serve(async (req: Request) => {
           return reply({
             success: true,
             commandId: existingCommandId,
-            expiresAt: String(existing.expiresAt),
+            expiresAt: pairingWindowDeadline(existing),
             delivered: typeof existing.deliveredAt === "string",
             ...pairingDetails(link, deviceId),
           });
@@ -381,7 +446,7 @@ Deno.serve(async (req: Request) => {
           return reply({
             success: true,
             commandId: existingCommandId,
-            expiresAt: String(existing.expiresAt),
+            expiresAt: pairingWindowDeadline(existing),
             completed: true,
             ...pairingDetails(link, deviceId),
           });
@@ -418,7 +483,10 @@ Deno.serve(async (req: Request) => {
       }
 
       const commandId = `cmd_${crypto.randomUUID().replaceAll("-", "").toUpperCase()}`;
-      const expiresAt = new Date(now.getTime() + 65_000).toISOString();
+      // 90 s pairing window plus 30 s to capture the bond/IRK and retry the
+      // acknowledgement after the phone link closes.
+      const expiresAt = new Date(now.getTime() + PROXIMITY_COMMAND_TTL_MS).toISOString();
+      const pairingWindowExpiresAt = new Date(now.getTime() + PAIRING_WINDOW_MS).toISOString();
       const command = {
         commandId,
         deviceId,
@@ -431,6 +499,8 @@ Deno.serve(async (req: Request) => {
         action: "enroll",
         requestedAt: now.toISOString(),
         expiresAt,
+        pairingWindowMs: PAIRING_WINDOW_MS,
+        pairingWindowExpiresAt,
         status: "pending",
         deliveredAt: null,
         deliveryNonce: null,
@@ -480,9 +550,11 @@ Deno.serve(async (req: Request) => {
       // 250 ms heartbeat, so it is already advertising when the user taps
       // Connect and the browser chooser can see it.
       let delivered = false;
+      let latestCommand: Record<string, unknown> | null = command;
       for (let attempt = 0; attempt < 10; attempt += 1) {
         await new Promise((resolve) => setTimeout(resolve, 250));
         const fresh = await readCommand(admin, commandId);
+        if (fresh) latestCommand = fresh;
         if (fresh && typeof fresh.deliveredAt === "string") {
           delivered = true;
           break;
@@ -493,7 +565,7 @@ Deno.serve(async (req: Request) => {
       return reply({
         success: true,
         commandId,
-        expiresAt,
+        expiresAt: pairingWindowDeadline(latestCommand),
         delivered,
         ...pairingDetails(link, deviceId),
       });

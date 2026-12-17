@@ -310,7 +310,7 @@ export function Tenants() {
       await data.deleteUser(userDeleting.uid);
       toast.success(
         'User deleted',
-        `${name} was removed from Users and Tenants; their share keys, RFID cards and fingerprints were deleted.`,
+        `${name} was removed from Users and Tenants; their share keys, RFID cards, fingerprints and Bluetooth proximity devices were deleted.`,
       );
       setUserDeleting(null);
     } catch (err) {
@@ -345,7 +345,7 @@ export function Tenants() {
       if (failed.size === 0) {
         toast.success(
           'Selected users deleted',
-          `${deleted} ${deleted === 1 ? 'entry was' : 'entries were'} removed; active share keys were revoked and linked RFID cards and fingerprints were deleted. Access logs are kept.`,
+          `${deleted} ${deleted === 1 ? 'entry was' : 'entries were'} removed; active share keys were revoked and linked RFID cards, fingerprints and Bluetooth proximity devices were deleted. Access logs are kept.`,
         );
       } else {
         toast.error(
@@ -966,7 +966,7 @@ export function Tenants() {
       <ConfirmDialog
         open={bulkDeleteOpen}
         title={`Delete ${selectedEntries.length} selected ${selectedEntries.length === 1 ? 'entry' : 'entries'}?`}
-        description="Selected accounts are deleted permanently; tenancy-only entries are removed from Users and Tenants. Active share keys are revoked and linked RFID cards and fingerprints are deleted. Access logs are kept. This cannot be undone."
+        description="Selected accounts are deleted permanently; tenancy-only entries are removed from Users and Tenants. Active share keys are revoked and linked RFID cards, fingerprints and Bluetooth proximity devices are deleted. Access logs are kept. This cannot be undone."
         confirmLabel={bulkDeleteBusy ? 'Deleting…' : 'Delete selected'}
         tone="danger"
         busy={bulkDeleteBusy}
@@ -977,7 +977,7 @@ export function Tenants() {
       <ConfirmDialog
         open={Boolean(userDeleting)}
         title="Delete user permanently?"
-        description={`${userDeleting?.displayName ?? 'This user'} will be removed from Users and Tenants, their active share keys will be revoked, linked RFID cards and fingerprints disabled, and the profile record deleted. This cannot be undone. Access logs are kept.`}
+        description={`${userDeleting?.displayName ?? 'This user'} will be removed from Users and Tenants, their active share keys will be revoked, linked RFID cards, fingerprints and Bluetooth proximity devices removed, and the profile record deleted. This cannot be undone. Access logs are kept.`}
         confirmLabel={userDeleteBusy ? 'Deleting…' : 'Delete user permanently'}
         tone="danger"
         busy={userDeleteBusy}
