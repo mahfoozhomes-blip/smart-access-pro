@@ -164,6 +164,27 @@ function pairingDetails(link: Record<string, unknown>, deviceId: string) {
   };
 }
 
+// True only while the assignee still exists as an account or a tenancy.
+// A deleted person must never receive a new credential on a retried link.
+async function assigneeRecordExists(admin: SupabaseClient, id: string): Promise<boolean> {
+  if (!id) return true;
+  if (isUuid(id)) {
+    const { data, error } = await admin
+      .from("profiles")
+      .select("id")
+      .eq("id", id)
+      .maybeSingle();
+    if (!error && data) return true;
+  }
+  const { data, error } = await admin
+    .from("app_records")
+    .select("record_id")
+    .eq("collection_name", "tenants")
+    .eq("record_id", id)
+    .maybeSingle();
+  return !error && !!data;
+}
+
 async function assigneeActive(admin: SupabaseClient, assignedUserId: string): Promise<boolean> {
   if (!assignedUserId) return true;
   if (isUuid(assignedUserId)) {
@@ -192,6 +213,62 @@ async function assigneeActive(admin: SupabaseClient, assignedUserId: string): Pr
   return tenantAccessOpen((tenant?.payload ?? null) as Record<string, unknown> | null);
 }
 
+// Cancel pending delete/clear proximity commands for this controller and phone
+// that were queued before this fresh enrollment. A delete that was waiting for
+// an offline controller must not run after the phone was paired again.
+async function cancelStaleProximityDeletes(
+  admin: SupabaseClient,
+  deviceId: string,
+  bleId: string,
+  nowIso: string,
+): Promise<void> {
+  if (!validId(deviceId) || normalizeBleId(bleId).length < 4) return;
+  const normalizedId = normalizeBleId(bleId);
+  const { data, error } = await admin
+    .from("app_records")
+    .select("record_id,payload")
+    .eq("collection_name", "enrollmentCommands")
+    .filter("payload->>deviceId", "eq", deviceId)
+    .filter("payload->>status", "eq", "pending")
+    .limit(100);
+  if (error) {
+    console.error("Pairing stale delete lookup failed:", error);
+    return;
+  }
+  const nowMs = Date.parse(nowIso);
+  for (const commandRow of data ?? []) {
+    const pending = (commandRow.payload ?? {}) as Record<string, unknown>;
+    if (pending.deviceId !== deviceId || pending.status !== "pending") continue;
+    const commandType = String(pending.commandType ?? "");
+    let stale = false;
+    if (commandType === "delete-proximity") {
+      stale = normalizeBleId(pending.bleAddress ?? pending.bleId) === normalizedId;
+    } else if (commandType === "clear-proximity") {
+      const requestedMs = Date.parse(String(pending.requestedAt ?? ""));
+      stale = Number.isFinite(nowMs) && Number.isFinite(requestedMs) && requestedMs <= nowMs;
+    }
+    if (!stale) continue;
+    const { error: cancelError } = await admin
+      .from("app_records")
+      .update({
+        payload: {
+          ...pending,
+          status: "cancelled",
+          result: "cancelled",
+          errorCode: "superseded-by-enrollment",
+          cancelledAt: nowIso,
+        },
+        updated_at: nowIso,
+      })
+      .eq("collection_name", "enrollmentCommands")
+      .eq("record_id", commandRow.record_id)
+      .filter("payload->>status", "eq", "pending");
+    if (cancelError) {
+      console.error("Pairing stale delete cancel failed:", cancelError);
+    }
+  }
+}
+
 async function finalizeLink(
   admin: SupabaseClient,
   row: Row,
@@ -202,10 +279,20 @@ async function finalizeLink(
   const bleAddress = displayBleAddress(command.bleAddress);
   if (!/^[A-Za-z0-9:_-]{4,64}$/.test(bleAddress)) return null;
   if (command.deviceId !== link.deviceId) return null;
+  const linkId = typeof link.linkId === "string" ? link.linkId : "";
+  if (typeof command.linkId === "string" && command.linkId && linkId &&
+      command.linkId !== linkId) return null;
 
   const nowIso = new Date().toISOString();
   const proximityId = `prox_${normalizeBleId(bleAddress)}`;
   const assignedUserId = typeof link.assignedUserId === "string" ? link.assignedUserId : "";
+  if (assignedUserId && !(await assigneeRecordExists(admin, assignedUserId))) {
+    throw new PairingError(
+      "The person assigned to this pairing link no longer exists. Create a new link for an active user.",
+      409,
+      "assignee-inactive",
+    );
+  }
   const extendsAccess = await assigneeActive(admin, assignedUserId);
   const irkRaw = typeof command.irk === "string"
     ? command.irk.trim().toUpperCase().replace(/[^0-9A-F]/g, "")
@@ -244,12 +331,25 @@ async function finalizeLink(
     source: "device",
   };
 
+  const commandDeviceId = String(command.deviceId ?? link.deviceId ?? "");
+  let credentialOwnerUid: unknown = row.owner_uid;
+  if (validId(commandDeviceId)) {
+    const { data: deviceRow } = await admin
+      .from("app_records")
+      .select("owner_uid")
+      .eq("collection_name", "devices")
+      .eq("record_id", commandDeviceId)
+      .maybeSingle();
+    if (typeof deviceRow?.owner_uid === "string" && deviceRow.owner_uid) {
+      credentialOwnerUid = deviceRow.owner_uid;
+    }
+  }
   const credentialWrite = await admin.from("app_records").upsert(
     {
       collection_name: "proximityCredentials",
       record_id: proximityId,
-      owner_uid: row.owner_uid,
-      entrance_id: String(link.entranceId ?? "") || null,
+      owner_uid: credentialOwnerUid,
+      entrance_id: entranceId || null,
       payload: record,
       updated_at: nowIso,
     },
@@ -286,6 +386,13 @@ async function finalizeLink(
         .eq("record_id", entranceId);
     }
   }
+
+  await cancelStaleProximityDeletes(
+    admin,
+    String(command.deviceId ?? link.deviceId ?? ""),
+    bleAddress,
+    nowIso,
+  );
 
   const consumedPayload = {
     ...link,
@@ -412,6 +519,15 @@ Deno.serve(async (req: Request) => {
       const link = activeLink(row);
       const deviceId = String(link.deviceId ?? "");
       const entranceId = String(link.entranceId ?? "");
+      const linkId = String(link.linkId ?? row.record_id);
+      const assignedUserId = typeof link.assignedUserId === "string" ? link.assignedUserId.trim() : "";
+      if (assignedUserId && !(await assigneeActive(admin, assignedUserId))) {
+        throw new PairingError(
+          "The person assigned to this pairing link no longer has active access. Create a new link for an active user.",
+          409,
+          "assignee-inactive",
+        );
+      }
       const { online } = await controllerOnline(admin, deviceId);
       if (!online) {
         throw new PairingError(
@@ -465,7 +581,7 @@ Deno.serve(async (req: Request) => {
         .limit(20);
       for (const pendingRow of pendingRows ?? []) {
         const pending = (pendingRow.payload ?? {}) as Record<string, unknown>;
-        if (pending.linkId !== link.linkId || pending.commandType !== "enroll-proximity") continue;
+        if (pending.linkId !== linkId || pending.commandType !== "enroll-proximity") continue;
         await admin
           .from("app_records")
           .update({

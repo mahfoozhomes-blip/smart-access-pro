@@ -1,4 +1,8 @@
 ﻿import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.49.1";
+import {
+  cancelStaleProximityDeleteCommands,
+  repairProximityCredentialsFromInventory,
+} from "./proximityRepair.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -66,6 +70,51 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 
 function isUuid(value: string): boolean {
   return UUID_PATTERN.test(value);
+}
+
+// True only while the assignee still exists as an account or a tenancy. A
+// deleted person must never receive a new or repaired credential.
+async function assigneeRecordExists(admin: AdminClient, id: string): Promise<boolean> {
+  if (!id) return true;
+  if (isUuid(id)) {
+    const { data, error } = await admin
+      .from("profiles")
+      .select("id")
+      .eq("id", id)
+      .maybeSingle();
+    if (!error && data) return true;
+  }
+  const { data, error } = await admin
+    .from("app_records")
+    .select("record_id")
+    .eq("collection_name", "tenants")
+    .eq("record_id", id)
+    .maybeSingle();
+  return !error && !!data;
+}
+
+async function readProximityTombstone(
+  admin: AdminClient,
+  entranceId: string,
+  normalizedId: string,
+): Promise<{ tombstoned: boolean; updatedAtMs: number }> {
+  if (!entranceId || normalizedId.length < 4) return { tombstoned: false, updatedAtMs: 0 };
+  const { data, error } = await admin
+    .from("app_records")
+    .select("payload,updated_at")
+    .eq("collection_name", "entrances")
+    .eq("record_id", entranceId)
+    .maybeSingle();
+  if (error || !data) return { tombstoned: true, updatedAtMs: 0 };
+  const payload = (data.payload ?? {}) as Record<string, unknown>;
+  const deleted = Array.isArray(payload.deletedProximityIds)
+    ? payload.deletedProximityIds.map((value: unknown) => normalizeBleId(value))
+    : [];
+  const updatedAtMs = Date.parse(String((data as { updated_at?: unknown }).updated_at ?? ""));
+  return {
+    tombstoned: deleted.includes(normalizedId),
+    updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : 0,
+  };
 }
 
 // Labels produced by the controller inventory import. A row with one of these
@@ -640,9 +689,11 @@ async function saveProximityCredentialFromAck(
     bleAddress: string;
     irk: string;
     nowIso: string;
+    deviceOwnerUid?: string | null;
+    repairOnly?: boolean;
   },
 ): Promise<void> {
-  const { commandRow, command, bleAddress, irk, nowIso } = options;
+  const { commandRow, command, bleAddress, irk, nowIso, deviceOwnerUid, repairOnly } = options;
   const normalizedId = normalizeBleId(bleAddress);
   if (normalizedId.length < 4) return;
   const proximityId = `prox_${normalizedId}`;
@@ -660,6 +711,46 @@ async function saveProximityCredentialFromAck(
   const finalIrk = /^[0-9A-F]{32}$/.test(irk)
     ? irk
     : (/^[0-9A-F]{32}$/.test(existingIrkRaw) ? existingIrkRaw : "");
+  if (repairOnly) {
+    // A retried acknowledgement must never recreate a deleted phone. The one
+    // exception is a genuine re-enrollment: its command was acknowledged after
+    // the deletion marker was written. The heartbeat inventory repair owns
+    // missing-row repair and applies the same tombstone and assignee checks.
+    const repairEntranceId = String(command.entranceId ?? commandRow?.entrance_id ?? "");
+    const tombstone = await readProximityTombstone(admin, repairEntranceId, normalizedId);
+    const ackMs = Date.parse(String(command.acknowledgedAt ?? ""));
+    const superseded = tombstone.tombstoned &&
+      Number.isFinite(ackMs) && tombstone.updatedAtMs > 0 && ackMs > tombstone.updatedAtMs;
+    if (tombstone.tombstoned && !superseded) return;
+    if (!tombstone.tombstoned) {
+      if (!existing) return;
+      if (/^[0-9A-F]{32}$/.test(existingIrkRaw) || !finalIrk) return;
+      const repairedPayload = { ...existing, irk: finalIrk };
+      const { error: repairError } = await admin
+        .from("app_records")
+        .update({ payload: repairedPayload, updated_at: nowIso })
+        .eq("collection_name", "proximityCredentials")
+        .eq("record_id", proximityId);
+      if (repairError) {
+        console.error("Proximity IRK repair failed:", repairError);
+      } else {
+        console.log("Repaired missing proximity IRK on existing credential:", {
+          proximityId,
+          bleAddress: formatProximityDisplayAddress(bleAddress),
+        });
+      }
+      return;
+    }
+    // The marker is older than this completed enrollment: save the row below.
+  }
+  const savedAssigneeId = String(command.assignedUserId ?? existing?.assignedUserId ?? "").trim();
+  if (savedAssigneeId && !(await assigneeRecordExists(admin, savedAssigneeId))) {
+    console.log("Skipped proximity credential save for a deleted assignee:", {
+      proximityId,
+      assignedUserId: savedAssigneeId,
+    });
+    return;
+  }
   const entranceId = String(
     command.entranceId ?? commandRow?.entrance_id ?? existing?.entranceId ?? "",
   );
@@ -681,9 +772,11 @@ async function saveProximityCredentialFromAck(
     suspendedForAccess: false,
     source: "device",
   };
-  const ownerUid = typeof commandRow?.owner_uid === "string"
-    ? commandRow.owner_uid
-    : (typeof command.ownerUid === "string" ? command.ownerUid : null);
+  const ownerUid = (typeof deviceOwnerUid === "string" && deviceOwnerUid)
+    ? deviceOwnerUid
+    : (typeof commandRow?.owner_uid === "string"
+      ? commandRow.owner_uid
+      : (typeof command.ownerUid === "string" ? command.ownerUid : null));
   const { error: saveError } = await admin
     .from("app_records")
     .upsert(
@@ -701,7 +794,17 @@ async function saveProximityCredentialFromAck(
     console.error("Proximity credential save from heartbeat failed:", saveError);
     return;
   }
+  console.log("Proximity credential saved from heartbeat ack:", {
+    proximityId,
+    bleAddress: formatProximityDisplayAddress(bleAddress),
+    irkSaved: Boolean(finalIrk),
+  });
   await liftProximityTombstone(admin, entranceId, normalizedId, nowIso);
+  await cancelStaleProximityDeleteCommands(admin, {
+    deviceId: String(command.deviceId ?? ""),
+    bleId: normalizedId,
+    nowIso,
+  });
 
   const linkId = typeof command.linkId === "string" ? command.linkId : "";
   if (!linkId) return;
@@ -1527,11 +1630,14 @@ Deno.serve(async (req: Request) => {
             .select("record_id,payload,updated_at")
             .eq("collection_name", "fingerprintRecords")
             .eq("owner_uid", ownerUid),
+          // Proximity credentials can be created by an administrator whose
+          // account differs from the controller owner. Match either the device
+          // owner or the entrance so every enrolled phone reaches the policy.
           admin
             .from("app_records")
             .select("record_id,payload,updated_at")
             .eq("collection_name", "proximityCredentials")
-            .eq("owner_uid", ownerUid),
+            .or(`owner_uid.eq.${ownerUid},entrance_id.eq.${entranceId}`),
         ]);
 
         const entranceRecord = entranceResult.data;
@@ -2024,25 +2130,27 @@ Deno.serve(async (req: Request) => {
           }
         }
 
-        const activeSubjectIds = new Set<string>();
-        for (const [id, profile] of profilesById) {
-          if (!isActiveStatus(profile.status)) continue;
-          if (profile.tenantId) {
-            // An unresolvable tenancy is not proof of an active grant.
-            if (tenancyLookupFailed) continue;
-            const tenantPayload = tenantPayloads.get(profile.tenantId);
-            // Status and the configured window both decide. A tenancy that is
-            // still marked active but whose end date has passed is expired.
-            if (tenantPayload && !tenantAccessOpen(tenantPayload)) continue;
+        const assigneeHasAccess = (id: string): boolean => {
+          const profile = profilesById.get(id);
+          if (profile) {
+            if (!isActiveStatus(profile.status)) return false;
+            if (profile.tenantId) {
+              // An unresolvable tenancy is not proof of an active grant.
+              if (tenancyLookupFailed) return false;
+              const tenantPayload = tenantPayloads.get(profile.tenantId);
+              // Status and the configured window both decide. A tenancy that is
+              // still marked active but whose end date has passed is expired.
+              if (tenantPayload && !tenantAccessOpen(tenantPayload)) return false;
+            }
+            return true;
           }
-          activeSubjectIds.add(id);
-        }
-        for (const id of directTenantIds) {
           // An unknown tenancy (deleted, never created) is not an active grant.
           const tenantPayload = tenantPayloads.get(id);
-          if (tenantPayload && tenantAccessOpen(tenantPayload)) {
-            activeSubjectIds.add(id);
-          }
+          return !!tenantPayload && tenantAccessOpen(tenantPayload);
+        };
+        const activeSubjectIds = new Set<string>();
+        for (const id of assignedIds) {
+          if (assigneeHasAccess(id)) activeSubjectIds.add(id);
         }
 
         if (assigneeLookupFailed) {
@@ -2173,43 +2281,73 @@ Deno.serve(async (req: Request) => {
           activeCardUids.add(uid);
         }
 
-        // Backfill a missing IRK onto an existing enrolled phone. Never create a
-        // new proximityCredentials row from controller inventory: the NimBLE
-        // bond store can hold stale or non-enrolled phones and that is how
-        // phantom rows such as "Bluetooth Phone 0B5C" appeared. Real enrolments
-        // are saved by the pairing link and by the heartbeat acknowledgement.
+        // Backfill a missing IRK onto an existing enrolled phone, and repair a
+        // missing row from controller inventory only when the phone matches a
+        // completed enroll-proximity command or a pairing link. The NimBLE bond
+        // store can hold stale or non-enrolled phones, so unmatched peers are
+        // still ignored and cannot create phantom rows.
         if (tombstonesUsable && inventory.proximity.length > 0) {
-          const proximityRowsById = new Map<string, CredentialRow>();
-          const proximityRowsByIrk = new Map<string, CredentialRow>();
-          for (const row of proximityRows) {
-            const payload = (row.payload ?? {}) as Record<string, unknown>;
-            const id = normalizeBleId(payload.bleAddress ?? payload.bleId ?? payload.irk);
-            if (id) proximityRowsById.set(id, row);
-            const irk = String(payload.irk ?? "").trim().toUpperCase().replace(/[^0-9A-F]/g, "");
-            if (/^[0-9A-F]{32}$/.test(irk)) proximityRowsByIrk.set(irk, row);
-          }
-          for (const peer of inventory.proximity.slice(0, 128)) {
-            if (peer.id.length < 4 || tombstones.proximity.has(peer.id)) continue;
-            const existingRow = proximityRowsById.get(peer.id) ??
-              (peer.irk ? proximityRowsByIrk.get(peer.irk) : undefined);
-            if (!existingRow) continue;
-            const payload = (existingRow.payload ?? {}) as Record<string, unknown>;
-            const currentIrk = String(payload.irk ?? "").trim().toUpperCase().replace(/[^0-9A-F]/g, "");
-            if (peer.irk && currentIrk !== peer.irk) {
-              const nextPayload = { ...payload, irk: peer.irk };
-              const { error: irkError } = await admin
-                .from("app_records")
-                .update({ payload: nextPayload, updated_at: nowIso })
-                .eq("collection_name", "proximityCredentials")
-                .eq("record_id", existingRow.record_id);
-              if (irkError) {
-                console.error("Proximity IRK backfill failed:", irkError);
-              } else {
-                existingRow.payload = nextPayload;
-                proximityRowsByIrk.set(peer.irk, existingRow);
-                const existingId = normalizeBleId(nextPayload.bleAddress ?? nextPayload.bleId ?? peer.id);
-                if (existingId) proximityRowsById.set(existingId, existingRow);
+          const proximityRowIdsBeforeRepair = new Set(proximityRows.map((row) => row.record_id));
+          await repairProximityCredentialsFromInventory(admin, {
+            deviceId: String(deviceId),
+            ownerUid,
+            entranceId,
+            nowIso,
+            inventoryProximity: inventory.proximity,
+            tombstonedProximity: tombstones.proximity,
+            profilesById,
+            tenantPayloads,
+            proximityRows,
+          });
+          // A repaired/created row can name an assignee that was not in the
+          // first lookup. Resolve it now so the phone is active on this beat
+          // instead of being sent as disabled for one beat.
+          const newAssigneeIds = [...new Set(
+            proximityRows
+              .filter((row) => !proximityRowIdsBeforeRepair.has(row.record_id))
+              .map((row) => String(((row.payload ?? {}) as Record<string, unknown>).assignedUserId ?? '').trim())
+              .filter((id) => id.length > 0 && !profilesById.has(id) && !tenantPayloads.has(id)),
+          )];
+          if (newAssigneeIds.length > 0) {
+            const newProfileIds = newAssigneeIds.filter(isUuid);
+            if (newProfileIds.length > 0) {
+              const { data: newProfiles, error: newProfilesError } = await admin
+                .from('profiles')
+                .select('id,status,tenant_id')
+                .in('id', newProfileIds);
+              if (newProfilesError) {
+                console.error('Repaired assignee profile lookup failed:', newProfilesError);
+                assigneeLookupFailed = true;
               }
+              for (const row of newProfiles ?? []) {
+                const record = row as { id: string; status?: string | null; tenant_id?: string | null };
+                const profileTenantId = String(record.tenant_id ?? '');
+                profilesById.set(String(record.id), { status: record.status, tenantId: profileTenantId });
+              }
+            }
+            const newTenantIds = new Set<string>(
+              newAssigneeIds.filter((id) => !profilesById.has(id)),
+            );
+            for (const profile of profilesById.values()) {
+              if (profile.tenantId) newTenantIds.add(profile.tenantId);
+            }
+            const missingTenantIds = [...newTenantIds].filter((id) => !tenantPayloads.has(id));
+            if (missingTenantIds.length > 0) {
+              const { data: newTenants, error: newTenantsError } = await admin
+                .from('app_records')
+                .select('record_id,payload')
+                .eq('collection_name', 'tenants')
+                .in('record_id', missingTenantIds);
+              if (newTenantsError) {
+                console.error('Repaired assignee tenancy lookup failed:', newTenantsError);
+                tenancyLookupFailed = true;
+              }
+              for (const row of newTenants ?? []) {
+                tenantPayloads.set(String(row.record_id), (row.payload ?? {}) as Record<string, unknown>);
+              }
+            }
+            for (const id of newAssigneeIds) {
+              if (assigneeHasAccess(id)) activeSubjectIds.add(id);
             }
           }
         }
@@ -2255,6 +2393,16 @@ Deno.serve(async (req: Request) => {
           revokedFingerprintSlots.delete(slot);
           activeFingerprintSlots.delete(slot);
           tombstonedFingerprintSlots.add(slot);
+        }
+        // A deleted phone that the controller still reports in its inventory
+        // must be denied at once, even inside the controller's recent-enrolment
+        // grace window. Only IDs the controller still reports are added, so the
+        // deny entry disappears after the cleanup command removes the peer.
+        const inventoryProximityIds = new Set(inventory.proximity.map((peer) => peer.id));
+        for (const id of tombstones.proximity) {
+          if (!inventoryProximityIds.has(id)) continue;
+          disabledProximityIds.add(id);
+          activeProximityIds.delete(id);
         }
 
         // A credential enrolled by this very beat has no database row yet (the
@@ -2555,8 +2703,23 @@ Deno.serve(async (req: Request) => {
           typeof command.deliveryNonce === "string" &&
           safeEqual(command.deliveryNonce, nonce) &&
           (!isCredentialCommand || command.commandType === commandType);
+        // The controller may finish the BLE bond just after the command TTL.
+        // A successful proximity acknowledgement is still the real pairing
+        // result, so accept it instead of dropping its IRK.
+        const lateProximitySuccess = validAck &&
+          commandType === "enroll-proximity" &&
+          result === "success" &&
+          !(Number.isFinite(expiry) && expiry > now.getTime());
+        const completedProximityRetry = !!command &&
+          command.deviceId === deviceId &&
+          command.commandType === "enroll-proximity" &&
+          command.status === "completed" &&
+          typeof command.deliveredAt === "string" &&
+          typeof command.deliveryNonce === "string" &&
+          safeEqual(command.deliveryNonce, nonce) &&
+          result === "success";
 
-        if (validAck && Number.isFinite(expiry) && expiry > now.getTime()) {
+        if (validAck && ((Number.isFinite(expiry) && expiry > now.getTime()) || lateProximitySuccess)) {
           const uid = typeof a.uid === "string"
             ? a.uid.trim().toUpperCase().slice(0, 40)
             : "";
@@ -2641,6 +2804,7 @@ Deno.serve(async (req: Request) => {
                 bleAddress,
                 irk,
                 nowIso,
+                deviceOwnerUid: ownerUid,
               });
             } catch (saveError) {
               console.error("Proximity credential save from heartbeat failed:", saveError);
@@ -2661,6 +2825,33 @@ Deno.serve(async (req: Request) => {
             .eq("record_id", commandId)
             .filter("payload->>status", "eq", "pending")
             .filter("payload->>deliveryNonce", "eq", nonce);
+        } else if (completedProximityRetry) {
+          // Repair a credential row lost after the command was marked complete
+          // (for example the function stopped between command update and save).
+          // Only fills a missing row or missing IRK; existing settings stay.
+          const retryBleAddress = typeof a.bleAddress === "string"
+            ? a.bleAddress.trim().toUpperCase().slice(0, 64)
+            : "";
+          const retryIrkRaw = typeof a.irk === "string"
+            ? a.irk.trim().toUpperCase().replace(/[^0-9A-F]/g, "")
+            : "";
+          const retryIrk = /^[0-9A-F]{32}$/.test(retryIrkRaw) ? retryIrkRaw : "";
+          if (/^[A-Za-z0-9:_-]{4,64}$/.test(retryBleAddress)) {
+            try {
+              await saveProximityCredentialFromAck(admin, {
+                commandRow: commandRecord as { owner_uid?: unknown; entrance_id?: unknown } | null,
+                command,
+                bleAddress: retryBleAddress,
+                irk: retryIrk,
+                nowIso,
+                deviceOwnerUid: ownerUid,
+                repairOnly: true,
+              });
+              acknowledgementAccepted = true;
+            } catch (saveError) {
+              console.error("Proximity credential retry repair failed:", saveError);
+            }
+          }
         }
       }
     }
